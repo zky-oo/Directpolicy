@@ -39,7 +39,7 @@ python src/train_g1.py \
 
 ## 闭环评估
 
-需要已配置的 RPL/Holosoma 与 Isaac Gym、项目的固定场景计划，以及兼容的原生记录器（含 `teacher_recording_v2/record_episodes.py`）。用 `--native-python` 指定已安装的 Isaac Gym shell 启动器，或者直接在可导入 Isaac Gym 的环境运行每个场景。场景计划的 `cases` 沿用项目的 `mode=matched` 格式，每项包含场景名、分组、地形列数、采样种子和环境行。
+需要已配置的 RPL/Holosoma 与 Isaac Gym、项目的固定场景计划，以及与仿真版本匹配的原生记录器。仓库的 `reference/` 提供项目记录器的源码副本。用 `--native-python` 指定已安装的 Isaac Gym shell 启动器，或者直接在可导入 Isaac Gym 的环境运行每个场景。仿真仓库应提供原有 RPL 教师检查点和 `teacher_screening/body_joint_mapping.json`。场景计划的 `cases` 沿用项目的 `mode=matched` 格式，每项包含场景名、分组、地形列数、采样种子和环境行。
 
 ```bash
 python src/evaluate_routes.py \
@@ -49,7 +49,7 @@ python src/evaluate_routes.py \
   --normalizer data/stair-slope/normalizer.json \
   --reference-pose config/reference_pose.json \
   --sim-repo /path/to/rpl-sim-repo \
-  --recorder-tools /path/to/recorder/reference \
+  --recorder-tools reference \
   --output artifacts/stair-slope-eval
 ```
 
