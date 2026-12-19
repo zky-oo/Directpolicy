@@ -19,3 +19,17 @@ artifacts/
 *.tar.gz
 *.zip
 *.log
+._*
+*.bak*
+*.ckpt
+*.pkl
+*.npy
+evals/
+datasets/
+teachers/
+snapshots/
+logs/
+cache/
+tmp/
+results/
+checkpoints/

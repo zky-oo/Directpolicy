@@ -1,0 +1,20 @@
+{
+  "body_link": "torso_link",
+  "xyz_m": [0.09, 0.0, 0.0813],
+  "rpy_deg": [1.69, 39.08, 0.0],
+  "source": "RealSense D455 waist mount (180-deg flipped) calibrated 2026-12-01",
+  "physical_verification": "RANSAC ground fit 2026-12-01: h_cam=0.9095m, inliers=90.2%, med_err=3.27mm, holes=5.57%",
+  "expected_horizontal_fov_deg": 101.41,
+  "native_intrinsics_480x270_flipped": {
+    "width": 480,
+    "height": 270,
+    "fx": 245.432,
+    "fy": 245.432,
+    "cx": 233.463,
+    "cy": 135.397,
+    "hfov_deg": 88.72,
+    "vfov_deg": 57.63,
+    "stereo_baseline_m": 0.095,
+    "blind_strip_side": "right"
+  }
+}

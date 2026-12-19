@@ -1,0 +1,8 @@
+{
+  "body_link": "torso_link",
+  "xyz_m": [0.0576235, 0.01753, 0.42987],
+  "rpy_deg": [0.0, 47.6, 0.0],
+  "source": "g1_29dof_rev_1_0.urdf d435_joint",
+  "physical_verification": "nominal; standing floor fit pending",
+  "expected_horizontal_fov_deg": 101.41
+}

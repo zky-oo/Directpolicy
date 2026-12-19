@@ -1,63 +1,59 @@
-# Directpolicy
+# DirectPolicy — Unitree G1 全地形端到端两步扩散策略
 
-面向 Unitree G1 的深度条件全身扩散策略。当前训练配方从随机初始化训练一个共享学生策略，覆盖上楼、下楼和斜坡。以 10 帧本体观测和 4 帧因果深度为输入，使用动作因果注意力、观测交叉注意力和上身参考。评估使用两步 DDIM，每 20 ms 重规划并下发关节目标。
+面向 **Unitree G1 29-DoF** 人形机器人的端到端全身扩散运动控制策略（DirectPolicy）代码仓库。系统以腰部 RealSense D455 4 帧稀疏 3D PointMap 为视觉记忆，采用 2 步 DDIM 扩散策略、Stage-4 CFG 自蒸馏单分支 `D_c`、Sim2Real 动力学域随机化（DR）教师微调，以及 R6 全地形抗锁死 DAgger 采集与训练管线。
 
-## 数据
+> 本仓库已于 **2026-12-20** 由远端训练主机 `/data/g1_stairs_work/` 全量同步更新，直接替换了 2026-11-27 的早期单阶段代码。
 
-| 地形 | 原始示范 | 学生成功 | 教师接管纠正 |
-|---|---:|---:|---:|
-| 上楼 | 1,000 | 125 | 125 |
-| 下楼 | 1,000 | 125 | 125 |
-| 斜坡 | 1,000 | 0 | 0 |
+## 核心架构与控制规格
 
-3,500 条轨迹参与同一轮训练。三类地形均衡采样，楼梯补充占每批四分之一。原始示范使用录制的上身参考，补充数据与闭环评估使用 [固定上身参考](config/reference_pose.json)。网络生成全身关节目标。
+- **控制频率与动作分块**：50 Hz 策略控制（`dt = 20 ms`，物理子步 `5 ms`，decimation `4`），`HORIZON = 20`，4 步执行前缀与 overlap 融合，输出 **29-DoF** 全身关节目标。
+- **视觉记忆（`g1_waist_heightmap_20261201/plan_b_pointmap/pointmap_sparse.py`）**：腰部 RealSense D455 深度输入，维护 **4 帧稀疏 3D PointMap** 关键帧记忆（兼容在线/离线统一有界历史缓冲区）。
+- **扩散采样与蒸馏（`cmdcfg_v3.py` / `stage4_distill_r5.py`）**：`cosine_zero_snr_v2` 噪声调度，**2 步 DDIM**（`99 → 49 → -1`），结合 `FootholdLoss` 落脚点约束与 Stage-4 CFG 自蒸馏单分支 `D_c`。
+- **Sim2Real 鲁棒性**：覆盖 20–30 ms 动作/推理延迟（`4–6` 个物理子步）、PD 增益 / 质量 / CoM / 摩擦域随机化（DR）、水平推力扰动及抗锁死教师接管恢复机制。
 
-准备项目已有的原始语料清单、500 条楼梯补充清单、清单引用的 HDF5 文件，以及按源文件 SHA-256 索引的上身参考 HDF5。数据路径由清单提供。新机器应把 HDF5 放到清单引用的位置。数据准备会检查清单来源、动作来源、地形分区与深度帧可用时刻，再拟合只覆盖当前训练集的归一化。仓库托管代码与参考配置，数据、权重和仿真资产由运行环境提供。
+## 目录结构总览
 
-## 训练
+| 目录 | 定位与内容 | 代表入口脚本 |
+|---|---|---|
+| [`r6_allterrain_20261219/`](r6_allterrain_20261219/scripts/) | **最新主线（R6）**：全地形 Sim2Real 强化 DAgger 采集与单卡训练 | `collect_r6_sim2real_dagger.py`、`train_r6_single_gpu.py`、`test_ff_sag_comp.py` |
+| [`sim2real_dr_20261215/`](sim2real_dr_20261215/scripts/) | **Sim2Real DR 主线**：DR 教师训练、压力门控、DP 蒸馏、Gate 2 评测、Run 3D–3F 诊断与 `r5_sysid_20261219/` | `train_dr_teachers.py`、`eval_teacher_dr_stress.py`、`train_dp_dr_distill.py`、`eval_gate2_suite.py`、`run3f/train_run3f.py` |
+| [`multiskill_20261206/`](multiskill_20261206/scripts/) | **多技能 DirectPolicy 基座**：DDP 预训练、DAgger、Stage 0/4 CFG 自蒸馏、RL 微调、导出及 Group A/B 消融 | `train_dp_ddp_r5.py`、`stage4_distill_r5.py`、`eval_multiskill_dp.py`、`export_multiskill_trt.py` |
+| [`sim2real_20261215/`](sim2real_20261215/) | 早期 Sim2Real RL 微调、压力评测、启动脚本与 `summary.md` | `scripts/train_dp_rl_sim2real.py`、`scripts/eval_sim2real_stress.py` |
+| [`il_20261215/`](il_20261215/) – [`il_r5_20261215/`](il_r5_20261215/) | IL 切换与交接实验（r1–r5）：采集、训练、验证脚本及报告 | `il_r5_20261215/scripts/collect_il5_hook.py`、`r5_core.py` |
+| [`ref_runtime/`](ref_runtime/) | 共享核心运行时：`rpl_training/`（环境/观测/奖励/课程配置）、`reference/`（录制/筛选/转移）、`src/`、`eval/`、`train/` 与 `teacher_screening/body_joint_mapping.json` | `rpl_training/train_agent.py`、`reference/teacher_screening/screen_teachers.py` |
+| [`g1_waist_heightmap_20261201/`](g1_waist_heightmap_20261201/) | `foothold_loss.py`、`local_heightmap.py`、`eval_foothold_suite.py`、`stage3_env.sh` 及 `plan_b_pointmap/` 核心与单测 | `plan_b_pointmap/pointmap_cmdcfg.py`、`pointmap_sparse.py` |
+| [`g1_waist_d455_20261201/`](g1_waist_d455_20261201/) | 腰部 D455 相机/指令配置、深度库、子步延迟及训练通用工具 | `waist_camera.py`、`waist_training_common.py`、`substep_delay.py` |
+| [`g1_head_stairs_20261127/`](g1_head_stairs_20261127/) | `camera.json`、`cmdcfg_*.py`、`substep_delay.py` 及 AST 依赖闭包引用的底层模块 | `cmdcfg_v3.py`、`cmdcfg_policy.py` |
+| [`g1_reference_continuity_20261121/`](g1_reference_continuity_20261121/) | 固定上身参考配置 `reference_pose.json`（注：其 `src/` 与 `eval/` 与 `ref_runtime/{src,eval}` 逐字节一致，未重复存放） | `reference_pose.json` |
 
-使用 Python 3.11 或 3.12。训练需要可用的 CUDA BF16 设备与匹配 CUDA 的 PyTorch。先在虚拟环境中安装对应的 PyTorch 和 [依赖](requirements.txt)。
+## 主要训练与评估入口
 
-```bash
-python -m pip install -r requirements.txt
+### 1. R6 全地形 Sim2Real DAgger（`r6_allterrain_20261219/scripts/`）
 
-python src/prepare_routes.py \
-  --base-manifest /path/to/original/manifest.json \
-  --stair-replay /path/to/stair/collection/correction_manifest.json \
-  --reference-pose config/reference_pose.json \
-  --out data/stair-slope
+- 采集带延迟（20–30 ms）、PD/质量/CoM/摩擦 DR、水平推力扰动及抗锁死教师恢复的 HDF5 数据：`collect_r6_sim2real_dagger.py`
+- 单卡训练 R6 全地形扩散策略（防锁死 `last_target` 正则、视觉槽位缓存增强、`p_uncond=0.15`）：`train_r6_single_gpu.py`
 
-python src/train_g1.py \
-  --manifest data/stair-slope/manifest.json \
-  --normalizer data/stair-slope/normalizer.json \
-  --upper-reference /path/to/upper_reference.h5 \
-  --stair-slope-only config/reference_pose.json \
-  --run-dir runs/stair-slope --steps 35000 --seed 101 --export-for-eval
-```
+### 2. Sim2Real DR 教师与 DP 蒸馏（`sim2real_dr_20261215/scripts/`）
 
-训练入口支持 `--preflight` 检查一个批次的前向、梯度及离线指标。续跑同一轮时，在原命令后加 `--resume runs/stair-slope/last.pt`。完成后使用 `student_final.pt`、`training_manifest.json`、此次拟合的 `normalizer.json` 和固定参考配置。
+- DR 教师训练与压力门控：`train_dr_teachers.py`、`eval_teacher_dr_stress.py`、`run3f/train_run3f.py`、`run3f/preflight_run3f.py`
+- 深度/DAgger 采集、DP 蒸馏与 Gate 2 套件评估：`collect_dr_depth.py`、`collect_dr_dagger.py`、`train_dp_dr_distill.py`、`eval_gate2_suite.py`
+- 系统辨识与物理诊断：`r5_sysid_20261219/scripts/`、`run3f_diagnostics/`、`run3e_followup/`、`tests_dp_review/test_dp_review_fixes.py`
 
-## 闭环评估
+### 3. Multi-Skill DirectPolicy 基座（`multiskill_20261206/scripts/`）
 
-需要已配置的 RPL/Holosoma 与 Isaac Gym、项目的固定场景计划，以及与仿真版本匹配的原生记录器。仓库的 `reference/` 提供项目记录器的源码副本。用 `--native-python` 指定已安装的 Isaac Gym shell 启动器，或者直接在可导入 Isaac Gym 的环境运行每个场景。仿真仓库应提供原有 RPL 教师检查点和 `teacher_screening/body_joint_mapping.json`。场景计划的 `cases` 沿用项目的 `mode=matched` 格式，每项包含场景名、分组、地形列数、采样种子和环境行。
+- 教师训练与数据采集：`train_multiskill_teacher.py`、`collect_multiskill_depth.py`、`collect_multiskill_dagger_r5.py`
+- 策略训练、Stage-4 自蒸馏、RL 与导出：`train_dp_ddp_r5.py`、`stage4_distill_r5.py`、`train_dp_rl_r7.py`、`export_multiskill_trt.py`
+- 统一评测与消融：`eval_multiskill_dp.py`、`group_a/`、`group_b/`、`ablations/`、`native_reval/`
 
-```bash
-python src/evaluate_routes.py \
-  --plan /path/to/frozen/plan.json \
-  --checkpoint runs/stair-slope/student_final.pt \
-  --training-manifest runs/stair-slope/training_manifest.json \
-  --normalizer data/stair-slope/normalizer.json \
-  --reference-pose config/reference_pose.json \
-  --sim-repo /path/to/rpl-sim-repo \
-  --recorder-tools reference \
-  --output artifacts/stair-slope-eval
-```
+## 环境依赖与未托管资产
 
-2026-11-23 的原始 50 Hz 仿真评估中，上楼 **39/40**，下楼 **37/40**，斜坡 **32/40**。
+运行脚本需在训练主机/仿真环境中外部提供：
 
-## 源码
+- **仿真与运行环境**：Linux CUDA GPU、Python（`hsgym` 环境）、PyTorch、Isaac Gym、`ref_runtime/thirdparty/holosoma`
+- **已排除的大文件与运行产物**（不纳入 Git）：
+  - 模型权重与导出文件：`*.pt`、`*.pth`、`*.onnx`、`*.engine`、`*.ckpt`、`teachers/`、`checkpoints/`、`dp_*/`、`snapshots/`
+  - 数据集、日志与评测输出：`*.h5`、`*.hdf5`、`*.npz`、`*.npy`、`datasets/`、`evals/`、`logs/`、`results/`、`diag/`、`runs/`、`run3e_followup/outputs/`、`*.mp4`、`*.log`
+  - 大体积清单/归一化文件：`normalizer.json`、`il_20261215/manifests/pre_switch_splits.json`、`il_r4_20261215/r4_handback_summary.json`
+  - 第三方依赖、缓存、备份及凭据：`holosoma`、`hsgym`、`isaacgym`、`cache/`、`tmp/`、`._*`、`__pycache__/`、`*.bak*`、`.env*`、`.netrc`、密钥/token 文件
 
-- `src/prepare_routes.py`、`src/train_g1.py` 与 `src/teacher_recording_v2/` 提供数据准备、训练与 HDF5 读取。
-- `src/policy.py`、`src/g1_noise.py` 和 `src/reference_training.py` 实现策略、噪声调度和动作衔接损失。
-- `src/student_adapter.py`、`src/reference_control.py` 和 `src/evaluate_routes.py` 提供闭环学生运行入口。
-- `experiments/` 保留楼梯回放采集及历史对照脚本。这些脚本使用原训练机的仿真目录和实验产物。
+> **提示**：脚本内默认保留远端训练机路径 `/data/g1_stairs_work/...` 以确保可直接对应原机运行环境；跨目录迁移时请同步调整 `sys.path` 与启动脚本环境变量。

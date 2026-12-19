@@ -1,0 +1,11 @@
+"""Shared B4 data collection and deployment parameters."""
+
+MATERIALS = ((0.4, 0.3), (0.65, 0.5), (0.9, 0.75), (1.0, 1.0), (1.2, 1.0))
+PREFIX = 4
+HORIZON_SECONDS = 20
+GOAL_DISTANCE = 6.0
+GUIDANCE_SCALE = 1.0
+DDIM_STEPS = 2
+OFFLINE_VAL_SEEDS = (1601, 1602, 1603)
+DEVELOPMENT_SEEDS = (1701, 1702, 1703)
+TRAIN_RECOVERY_SEEDS = (601, 602, 603)
