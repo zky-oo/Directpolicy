@@ -1,0 +1,16 @@
+--- a/pointmap_sparse.py
++++ b/pointmap_sparse.py
+@@ -93,7 +93,12 @@
+                 self.keyframes.append(latest)
+         else:
+             self.keyframes.append(latest)
+-        if len(self.keyframes) > 64:
++        # Travel is nondecreasing. If the second frame already covers the
++        # furthest distance target, the oldest cannot be selected again.
++        if (len(self.keyframes) > 64 and
++                self.keyframes[1][1] <= distance - KEYFRAME_DIST_M[0] + 1e-9):
++            del self.keyframes[0]
++        elif len(self.keyframes) > 64:
+             # Keep all 12 recent samples. Older samples with redundant travel
+             # coordinates go first, preserving the distance coverage during pauses.
+             frames = self.keyframes

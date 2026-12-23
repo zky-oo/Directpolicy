@@ -1,0 +1,788 @@
+--- a/runtime.py
++++ b/runtime.py
+@@ -110,6 +110,175 @@
+     return np.array([q[1],q[2],q[3],q[0]],dtype=np.float32)
+ 
+ 
++def pose_at_capture(history, capture_ns):
++    """Interpolate two already received poses. Never extrapolate or bridge a missed tick."""
++    t1, right = history[-1]
++    if capture_ns >= t1:
++        return right
++    for t0, left in reversed(history):
++        if t0 > capture_ns:
++            t1, right = t0, left
++            continue
++        if t0 == capture_ns:
++            return left
++        if t1 - t0 > 30_000_000:
++            return left if capture_ns - t0 <= t1 - capture_ns else right
++        u = (capture_ns - t0) / (t1 - t0)
++        p0, yaw0, dist0, q0, j0 = left
++        p1, yaw1, dist1, q1, j1 = right
++        dot = float(np.dot(q0, q1))
++        if dot < 0.0:
++            q1, dot = -q1, -dot
++        if dot > 0.9995:
++            q = q0 + u * (q1 - q0)
++        else:
++            angle = math.acos(dot)
++            q = math.sin((1.0 - u) * angle) * q0 + math.sin(u * angle) * q1
++        q = q / np.linalg.norm(q)
++        yaw = math.remainder(yaw0 + u * math.remainder(yaw1 - yaw0, math.tau), math.tau)
++        return (p0 + u * (p1 - p0), yaw, dist0 + u * (dist1 - dist0),
++                q, j0 + u * (j1 - j0))
++    return history[0][1]
++
++
++class OdomCumConsumer:
++    """Cumulative ESKF odometry consumer preventing double integration on fallback recovery."""
++
++    def __init__(self, gap_reset_ns=45_000_000, step_gap_ns=25_000_000, max_skew_ns=0):
++        self.gap_reset_ns = int(gap_reset_ns)
++        self.step_gap_ns = int(step_gap_ns)
++        self.max_skew_ns = int(max_skew_ns)
++        self.token = None
++        self.origin_pending = True
++        self.anchored = False
++        self.seq = 0
++        self.pos = np.zeros(3, dtype=np.float64)
++        self.yaw = 0.0
++        self.used_fallback = False
++        self.degraded_gap = False
++        self.last_input_stamp = 0
++        self.stats = dict(
++            cum_ok=0, cum_seq_gap=0, cum_reanchor=0, cum_reanchor_degraded=0,
++            cum_stale_or_dup=0, legacy_ok=0, stance_fallback=0,
++            degraded_gap_fallback=0, session_resets=0,
++        )
++
++    def _parse_cum(self, raw, token, stamp):
++        if raw is None or len(raw) != ODOM_CUM.size:
++            return None
++        try:
++            oc = ODOM_CUM.unpack(raw)
++        except struct.error:
++            return None
++        if (oc[0] == b'G1DPOC01' and oc[1] == token and abs(oc[2] - stamp) <= self.max_skew_ns
++                and oc[8] == 1 and math.isfinite(oc[4]) and math.isfinite(oc[5])
++                and math.isfinite(oc[6]) and math.isfinite(oc[7])):
++            return int(oc[3]), np.array(oc[4:7], dtype=np.float64), float(oc[7])
++        return None
++
++    def _parse_legacy(self, raw, token, stamp):
++        if raw is None or len(raw) != ODOM.size:
++            return None
++        try:
++            om = ODOM.unpack(raw)
++        except struct.error:
++            return None
++        if (om[0] == b'G1DPOD01' and om[1] == token and abs(om[2] - stamp) <= self.max_skew_ns
++                and om[23] == 1 and math.isfinite(om[6])
++                and math.isfinite(om[3]) and math.isfinite(om[4]) and math.isfinite(om[5])):
++            return float(om[6]), np.array(om[3:6], dtype=np.float64)
++        return None
++
++    def _fallback(self, legacy, in_gap):
++        self.used_fallback = True
++        if in_gap:
++            self.degraded_gap = True
++            self.stats['degraded_gap_fallback'] += 1
++        if legacy is not None:
++            self.stats['legacy_ok'] += 1
++            return legacy
++        self.stats['stance_fallback'] += 1
++        return None
++
++    def consume(self, token, stamp, cum_raw, legacy_raw):
++        # Ignore duplicate/out-of-order inputs matching Policy.update before mutating state.
++        if token == self.token and stamp <= self.last_input_stamp:
++            return None
++        # Match Policy.update reset condition: new session or >45ms input gap (NOT depth=None).
++        if token != self.token or (self.last_input_stamp > 0 and stamp - self.last_input_stamp > self.gap_reset_ns):
++            self.token = token
++            self.origin_pending = True
++            self.anchored = False
++            self.seq = 0
++            self.pos = np.zeros(3, dtype=np.float64)
++            self.yaw = 0.0
++            self.used_fallback = False
++            self.degraded_gap = False
++            self.last_input_stamp = 0
++            self.stats['session_resets'] += 1
++        prev_stamp = self.last_input_stamp
++        in_gap = prev_stamp > 0 and (stamp - prev_stamp) > self.step_gap_ns
++        self.last_input_stamp = stamp
++
++        cum = self._parse_cum(cum_raw, token, stamp)
++        legacy = self._parse_legacy(legacy_raw, token, stamp)
++
++        if self.origin_pending:
++            self.origin_pending = False
++            if cum is not None:
++                self.seq, self.pos, self.yaw = cum
++                self.anchored = True
++                self.used_fallback = False
++                self.stats['cum_ok'] += 1
++            else:
++                self.used_fallback = True
++            return (0.0, np.zeros(3, dtype=np.float64))
++
++        if cum is None:
++            return self._fallback(legacy, in_gap)
++
++        seq, cur_pos, cur_yaw = cum
++        if self.anchored and seq <= self.seq:
++            self.stats['cum_stale_or_dup'] += 1
++            return self._fallback(legacy, in_gap)
++
++        if not self.anchored or self.used_fallback:
++            # First valid cum after fallback or cum-less origin: consume matching legacy/stance
++            # for this tick only and re-anchor without subtracting prior pos.
++            self.seq = seq
++            self.pos = cur_pos
++            self.yaw = cur_yaw
++            self.anchored = True
++            self.used_fallback = False
++            if in_gap:
++                self.degraded_gap = True
++                self.stats['degraded_gap_fallback'] += 1
++            if self.degraded_gap:
++                self.stats['cum_reanchor_degraded'] += 1
++                self.degraded_gap = False
++            else:
++                self.stats['cum_reanchor'] += 1
++            if legacy is not None:
++                self.stats['legacy_ok'] += 1
++                return legacy
++            self.stats['stance_fallback'] += 1
++            return None
++
++        if seq - self.seq > 1:
++            self.stats['cum_seq_gap'] += 1
++        turn = math.remainder(cur_yaw - self.yaw, 2.0 * math.pi)
++        dpx = cur_pos[0] - self.pos[0]
++        dpy = cur_pos[1] - self.pos[1]
++        dpz = cur_pos[2] - self.pos[2]
++        cy, sy = math.cos(cur_yaw), math.sin(cur_yaw)
++        ext = (turn, np.array([cy * dpx + sy * dpy, -sy * dpx + cy * dpy, dpz], dtype=np.float64))
++        self.seq = seq
++        self.pos = cur_pos
++        self.yaw = cur_yaw
++        self.stats['cum_ok'] += 1
++        return ext
++
++
+ def publish(path,data):
+     pending=path.with_suffix('.pending')
+     pending.write_bytes(data)
+@@ -482,7 +651,7 @@
+                 return None
+             depth_m,valid,k,depth_stamp=depth
+             if depth_stamp!=self.last_depth_stamp:
+-                _,cap_pose=min(self.pose_ring,key=lambda entry:abs(entry[0]-depth_stamp))
++                cap_pose=pose_at_capture(self.pose_ring,depth_stamp)
+                 tracker.add_depth(depth_stamp*1e-9,depth_m,valid,k,cap_pose,camera=CAMERA_HM)
+                 self.last_depth_stamp=depth_stamp
+             vision=tracker.query(stamp*1e-9)
+@@ -535,10 +704,43 @@
+         return OUTPUT.pack(b'G1DPOUT1',token,stamp,depth_stamp,*target)
+ 
+ 
++def open_vision_trace(ipc):
++    import tempfile
++    fd, name = tempfile.mkstemp(dir=ipc)
++    try:
++        with os.fdopen(fd, 'w+b') as f:
++            size = 12000 * 10 * 8
++            if hasattr(os, 'posix_fallocate'):
++                os.posix_fallocate(f.fileno(), 0, size)
++            else:
++                f.write(bytes(size))
++                f.flush()
++            ring = np.memmap(f, mode='r+', dtype='<u8', shape=(12000, 10))
++        os.replace(name, ipc / 'vision_trace_v1.bin')
++        return ring
++    finally:
++        Path(name).unlink(missing_ok=True)
++
++
++def trace_vision(ring, index, token, stamp, start, published, tracker):
++    row = ring[index % len(ring)]
++    row[9] = 0
++    row[0:4] = token, stamp, start, published
++    row[4:8] = [round(float(t) * 1e9) for t in tracker.selected[0]]
++    row[8] = np.count_nonzero(tracker.selected[3][-1, 3])
++    row[9] = stamp
++
++
+ def serve(ipc,rclpy,node,camera,policy,engine,speed_qualified,timing,mapping_verified,axis_check_required,native_depth):
+     stop=Event()
+     camera_errors=[]
+     axes_ready=False
++    vision_trace=None
++    if policy.pointmap_tracker is not None:
++        try:
++            vision_trace=open_vision_trace(ipc)
++        except (OSError,ValueError,MemoryError) as error:
++            print(f'Vision trace unavailable: {error}',flush=True)
+ 
+     def receive_depth():
+         nonlocal axes_ready
+@@ -576,8 +778,8 @@
+     input_path=ipc/'input.bin'
+     odom_path=ipc/'odom.bin'
+     odom_cum_path=ipc/'odom_cum.bin'
+-    odom_state=dict(token=None,seq=0,pos=np.zeros(3,dtype=np.float64),yaw=0.0)
+-    odom_stats=dict(cum_ok=0,cum_seq_gap=0,legacy_ok=0,stance_fallback=0,session_resets=0)
++    odom_consumer=OdomCumConsumer()
++    odom_stats=odom_consumer.stats
+     next_status=0
+     counts=dict(inputs=0,outputs=0,late=0,missing_depth=0)
+     try:
+@@ -590,6 +792,7 @@
+                             physical_joint_mapping_verified=axes_ready if axis_check_required else None,
+                             latency_qualified=speed_qualified,depth_received=camera.received,
+                             depth_history=len(camera.frames),error=camera.error,bench=timing,
++                            vision_trace_enabled=vision_trace is not None,
+                             native_deferred=camera.native_deferred,
+                             native_retried=camera.native_retried,
+                             native_future_rejected=camera.native_future_rejected,
+@@ -626,51 +829,16 @@
+                 counts['missing_depth']+=1
+                 if policy.pointmap_tracker is None or not speed_qualified or not axes_ready:
+                     continue
+-            ext_odom=None
++            cum_raw=legacy_raw=None
+             try:
+                 cum_raw=odom_cum_path.read_bytes()
+-                if len(cum_raw)==ODOM_CUM.size:
+-                    oc=ODOM_CUM.unpack(cum_raw)
+-                    if (oc[0]==b'G1DPOC01' and oc[1]==item[1] and abs(oc[2]-item[2])<=5_000_000
+-                            and oc[8]==1 and math.isfinite(oc[4]) and math.isfinite(oc[5])
+-                            and math.isfinite(oc[6]) and math.isfinite(oc[7])):
+-                        seq=int(oc[3])
+-                        cur_pos=np.array(oc[4:7],dtype=np.float64)
+-                        cur_yaw=float(oc[7])
+-                        if odom_state['token']!=item[1] or seq<odom_state['seq']:
+-                            odom_state['token']=item[1]
+-                            odom_state['seq']=0
+-                            odom_state['pos']=np.zeros(3,dtype=np.float64)
+-                            odom_state['yaw']=0.0
+-                            odom_stats['session_resets']+=1
+-                        if odom_state['seq']>0 and seq-odom_state['seq']>1:
+-                            odom_stats['cum_seq_gap']+=1
+-                        turn=math.remainder(cur_yaw-odom_state['yaw'],2.0*math.pi)
+-                        dpx=cur_pos[0]-odom_state['pos'][0]
+-                        dpy=cur_pos[1]-odom_state['pos'][1]
+-                        dpz=cur_pos[2]-odom_state['pos'][2]
+-                        cy,sy=math.cos(cur_yaw),math.sin(cur_yaw)
+-                        ext_odom=(turn,np.array([cy*dpx+sy*dpy,-sy*dpx+cy*dpy,dpz],dtype=np.float64))
+-                        odom_state['seq']=seq
+-                        odom_state['pos']=cur_pos
+-                        odom_state['yaw']=cur_yaw
+-                        odom_stats['cum_ok']+=1
+-            except (OSError,struct.error):
+-                ext_odom=None
+-            if ext_odom is None:
+-                try:
+-                    odom_raw=odom_path.read_bytes()
+-                    if len(odom_raw)==ODOM.size:
+-                        om=ODOM.unpack(odom_raw)
+-                        if (om[0]==b'G1DPOD01' and om[1]==item[1] and abs(om[2]-item[2])<=5_000_000
+-                                and om[23]==1 and math.isfinite(om[6])
+-                                and math.isfinite(om[3]) and math.isfinite(om[4]) and math.isfinite(om[5])):
+-                            ext_odom=(om[6],np.array(om[3:6],dtype=np.float64))
+-                            odom_stats['legacy_ok']+=1
+-                except (OSError,struct.error):
+-                    ext_odom=None
+-            if ext_odom is None:
+-                odom_stats['stance_fallback']+=1
++            except OSError:
++                cum_raw=None
++            try:
++                legacy_raw=odom_path.read_bytes()
++            except OSError:
++                legacy_raw=None
++            ext_odom=odom_consumer.consume(item[1],item[2],cum_raw,legacy_raw)
+             targets=policy.update(item,depth,engine,deadline,external_odom=ext_odom)
+             if time.monotonic_ns()>=deadline:
+                 policy.previous=None
+@@ -679,6 +847,13 @@
+             if targets is not None:
+                 publish(ipc/'output.bin',targets)
+                 counts['outputs']+=1
++                if vision_trace is not None:
++                    try:
++                        trace_vision(vision_trace,counts['outputs']-1,item[1],item[2],
++                                     start,time.monotonic_ns(),policy.pointmap_tracker)
++                    except (OSError,ValueError,TypeError,IndexError,OverflowError,MemoryError) as error:
++                        print(f'Vision trace disabled: {error}',flush=True)
++                        vision_trace=None
+         if camera_errors:
+             raise RuntimeError('Depth receiver failed') from camera_errors[0]
+     finally:
+--- a/State_Diffusion.cpp
++++ b/State_Diffusion.cpp
+@@ -1,5 +1,6 @@
+ #include "State_Diffusion.h"
+ #include <algorithm>
++#include <cctype>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
+@@ -12,6 +13,16 @@
+ constexpr float yaw_release_rate = 0.6f;  // rad/s²
+ constexpr uint64_t max_action_depth_age_ns = 120'000'000;
+ constexpr size_t kTraceCapacity = 120000;
++constexpr uint64_t kMinTraceFreeBytes = 512ULL << 20;
++constexpr size_t kMaxSessionTraceFiles = 5;
++
++// Keep the 50 Hz grid across normal 1 kHz tick jitter. After a stall
++// start a new grid instead of sending compressed catch-up requests.
++constexpr uint64_t nextInputDeadline(uint64_t now, uint64_t due) {
++    constexpr uint64_t period = 20'000'000;
++    constexpr uint64_t tick = 1'000'000;
++    return (due && now >= due && now - due <= tick ? due : now) + period;
++}
+ 
+ #pragma pack(push, 1)
+ struct EskfTraceHeader {
+@@ -35,6 +46,7 @@
+ State_Diffusion::State_Diffusion(int id,std::string name):FSMState(id,name) {
+     shadow_eskf_.setVariant(ImuLegESKF::Variant::kB3GeomC10);
+     trace_buf_.resize(kTraceCapacity);
++    flush_buf_.resize(kTraceCapacity);
+ 
+     const auto contract=YAML::LoadFile("diffusion_20261124/contract.json");
+     const auto names=contract["joint_names"].as<std::vector<std::string>>();
+@@ -72,57 +84,150 @@
+         [passive_state](const auto& transition){return transition.second==passive_state;});
+     registered_checks.insert(registered_checks.begin(),{[this](){return passive_;},passive_state});
+     registered_checks.emplace_back([this](){return fallback_;},FSMStringMap.right.at("FixStand"));
++    trace_thread_ = std::thread(&State_Diffusion::traceWorker, this);
+ }
+ 
+ void State_Diffusion::enter() {
+     session_=diffusion::now();
+     last_input_=response_=response_depth_=first_response_=0;
++    next_input_ns_=0;
+     last_eskf_ns_=session_;
+     yaw_command_=0.f;
+     last_cmd_.fill(0.f);
+     fallback_=false;
+     passive_=false;
++    active_=true;
+     trace_head_=0;
+     trace_count_=0;
+     trace_step_=0;
+     odom_write_fail_=0;
+     std::array<float,29> q_init{}, dq_init{};
++    std::array<float,4> quat_init{};
++    std::array<float,3> accel_init{};
++    {
++        std::lock_guard<std::mutex> lock(lowstate->mutex_);
++        const auto& imu=lowstate->msg_.imu_state();
++        const auto& iq=imu.quaternion();
++        const auto& ia=imu.accelerometer();
++        for(size_t j=0;j<4;++j) quat_init[j]=iq[j];
++        for(size_t j=0;j<3;++j) accel_init[j]=ia[j];
++        const auto& ms=lowstate->msg_.motor_state();
++        for(size_t i=0;i<29;++i) {
++            const auto& measurement=ms[motor_slot_[i]];
++            q_init[i]=measurement.q()*signs_[i];
++            dq_init[i]=measurement.dq()*signs_[i];
++        }
++    }
+     for(size_t i=0;i<29;++i) {
+-        const auto& measurement=lowstate->msg_.motor_state()[motor_slot_[i]];
+         const auto& standing=lowcmd->msg_.motor_cmd()[motor_slot_[i]];
+-        const float q=measurement.q()*signs_[i];
+-        const float dq=measurement.dq()*signs_[i];
++        const float q=q_init[i];
+         const float held_q=standing.q()*signs_[i];
+         if(!std::isfinite(q) || !std::isfinite(held_q) ||
+            !std::isfinite(standing.kp()) || standing.kp()<0.f ||
+            !std::isfinite(standing.kd()) || standing.kd()<0.f) {
+             passive_=true;
+         }
+-        q_init[i]=q;
+-        dq_init[i]=dq;
+         target_[i]=q;
+         desired_[i]=sent_[i]=initial_[i]=held_q;
+         initial_kp_[i]=standing.kp();
+         initial_kd_[i]=standing.kd();
+     }
+-    const auto& imu=lowstate->msg_.imu_state();
+-    eskf_.reset(imu.quaternion().data(), imu.accelerometer().data(), q_init.data(), dq_init.data());
+-    shadow_eskf_.reset(imu.quaternion().data(), imu.accelerometer().data(), q_init.data(), dq_init.data());
++    eskf_.reset(quat_init.data(), accel_init.data(), q_init.data(), dq_init.data());
++    shadow_eskf_.reset(quat_init.data(), accel_init.data(), q_init.data(), dq_init.data());
+     spdlog::info("Diffusion latched after R1+Y with yaw release limited to {:.1f} rad/s^2 (shadow kB3GeomC10 + 1kHz trace active)", yaw_release_rate);
+ }
+ 
++State_Diffusion::~State_Diffusion() {
++    if (active_) {
++        active_ = false;
++        std::remove(diffusion::input);
++        std::remove(diffusion::odom_path);
++        std::remove(diffusion::odom_cum_path);
++    }
++    {
++        std::unique_lock<std::mutex> lk(trace_mu_);
++        trace_cv_.wait(lk, [this] { return !trace_pending_; });
++        trace_stop_ = true;
++    }
++    trace_cv_.notify_one();
++    if (trace_thread_.joinable()) trace_thread_.join();
++    if (trace_count_ > 0) {
++        const size_t cnt = trace_count_;
++        const size_t hd = trace_head_;
++        trace_count_ = 0;
++        trace_head_ = 0;
++        writeTraceBuffer(trace_buf_, cnt, hd, session_, odom_write_fail_, "shutdown");
++    }
++}
++
+ void State_Diffusion::exit() {
++    active_ = false;
+     std::remove(diffusion::input);
+     std::remove(diffusion::odom_path);
+     std::remove(diffusion::odom_cum_path);
+     if (trace_count_ == 0) return;
+ 
++    std::unique_lock<std::mutex> lk(trace_mu_, std::try_to_lock);
++    if (!lk.owns_lock() || trace_pending_) {
++        spdlog::warn("Skipping async 1kHz ESKF trace handoff ({} samples): previous flush busy", trace_count_);
++        trace_head_ = 0;
++        trace_count_ = 0;
++        return;
++    }
++    trace_buf_.swap(flush_buf_);
++    flush_count_ = trace_count_;
++    flush_head_ = trace_head_;
++    flush_session_ = session_;
++    flush_odom_fail_ = odom_write_fail_;
++    trace_head_ = 0;
++    trace_count_ = 0;
++    trace_pending_ = true;
++    lk.unlock();
++    trace_cv_.notify_one();
++}
++
++void State_Diffusion::traceWorker() {
++    while (true) {
++        size_t cnt = 0, hd = 0;
++        uint64_t sess = 0;
++        uint32_t ofail = 0;
++        {
++            std::unique_lock<std::mutex> lk(trace_mu_);
++            trace_cv_.wait(lk, [this] { return trace_pending_ || trace_stop_; });
++            if (trace_stop_ && !trace_pending_) break;
++            cnt = flush_count_;
++            hd = flush_head_;
++            sess = flush_session_;
++            ofail = flush_odom_fail_;
++        }
++        writeTraceBuffer(flush_buf_, cnt, hd, sess, ofail, "exit");
++        {
++            std::lock_guard<std::mutex> lk(trace_mu_);
++            trace_pending_ = false;
++        }
++        trace_cv_.notify_all();
++    }
++}
++
++void State_Diffusion::writeTraceBuffer(const std::vector<EskfTraceSample>& buf,
++                                         size_t count, size_t head, uint64_t session,
++                                         uint32_t odom_fail, const char* reason) {
++    if (count == 0 || buf.empty()) return;
+     try {
+         const char* home = std::getenv("HOME");
+         const std::filesystem::path diag_dir =
+             std::filesystem::path(home ? home : "/home/unitree") / ".local/state/g1_diffusion_diagnostics";
+         std::filesystem::create_directories(diag_dir);
+-        const std::string fname = "eskf_1khz_" + std::to_string(session_) + ".bin";
++        const uint64_t needed =
++            sizeof(EskfTraceHeader) + static_cast<uint64_t>(count) * sizeof(EskfTraceSample);
++        std::error_code sp_ec;
++        const auto sp = std::filesystem::space(diag_dir, sp_ec);
++        if (!sp_ec && (sp.available <= needed || (sp.available - needed) < kMinTraceFreeBytes)) {
++            spdlog::warn("Skipping 1kHz ESKF trace ({}): low free space after {} MiB write ({} MiB free)",
++                         reason ? reason : "unknown", (needed >> 20) + 1, sp.available >> 20);
++            return;
++        }
++        const std::string fname = "eskf_1khz_" + std::to_string(session) + ".bin";
+         const std::filesystem::path final_path = diag_dir / fname;
+         const std::filesystem::path tmp_path = diag_dir / (fname + ".tmp");
+ 
+@@ -130,19 +235,19 @@
+         std::memcpy(hdr.magic, "G1ESKF1K", 8);
+         hdr.version = 1;
+         hdr.sample_bytes = sizeof(EskfTraceSample);
+-        hdr.session_ns = session_;
+-        hdr.count = trace_count_;
++        hdr.session_ns = session;
++        hdr.count = count;
+ 
+         std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+         out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+-        const size_t cap = trace_buf_.size();
+-        const size_t start = (trace_count_ < cap) ? 0 : trace_head_;
+-        const size_t first_chunk = std::min(trace_count_, cap - start);
+-        out.write(reinterpret_cast<const char*>(trace_buf_.data() + start),
++        const size_t cap = buf.size();
++        const size_t start = (count < cap) ? 0 : head;
++        const size_t first_chunk = std::min(count, cap - start);
++        out.write(reinterpret_cast<const char*>(buf.data() + start),
+                   static_cast<std::streamsize>(first_chunk * sizeof(EskfTraceSample)));
+-        if (first_chunk < trace_count_) {
+-            out.write(reinterpret_cast<const char*>(trace_buf_.data()),
+-                      static_cast<std::streamsize>((trace_count_ - first_chunk) * sizeof(EskfTraceSample)));
++        if (first_chunk < count) {
++            out.write(reinterpret_cast<const char*>(buf.data()),
++                      static_cast<std::streamsize>((count - first_chunk) * sizeof(EskfTraceSample)));
+         }
+         out.close();
+         if (out && std::rename(tmp_path.c_str(), final_path.c_str()) == 0) {
+@@ -152,21 +257,57 @@
+             if (::symlink(fname.c_str(), link_tmp.c_str()) == 0) {
+                 std::rename(link_tmp.c_str(), link_path.c_str());
+             }
++            // Cross-process ring index tracking only files created by this feature; user traces untouched.
++            const std::filesystem::path ring_path = diag_dir / "eskf_1khz_ring_v1.txt";
++            const std::filesystem::path ring_tmp = diag_dir / "eskf_1khz_ring_v1.txt.tmp";
++            auto is_trace_name = [](const std::string& n) -> bool {
++                if (n.size() <= 14 || n.rfind("eskf_1khz_", 0) != 0 || n.substr(n.size() - 4) != ".bin") return false;
++                for (size_t k = 10; k < n.size() - 4; ++k) {
++                    if (!std::isdigit(static_cast<unsigned char>(n[k]))) return false;
++                }
++                return true;
++            };
++            std::vector<std::string> ring;
++            {
++                std::ifstream rin(ring_path);
++                std::string line;
++                while (std::getline(rin, line)) {
++                    if (!line.empty() && line.back() == '\r') line.pop_back();
++                    if (is_trace_name(line) && line != fname &&
++                        std::find(ring.begin(), ring.end(), line) == ring.end()) {
++                        std::error_code ex_ec;
++                        if (std::filesystem::exists(diag_dir / line, ex_ec)) ring.push_back(line);
++                    }
++                }
++            }
++            ring.push_back(fname);
++            while (ring.size() > kMaxSessionTraceFiles) {
++                std::error_code rm_ec;
++                std::filesystem::remove(diag_dir / ring.front(), rm_ec);
++                ring.erase(ring.begin());
++            }
++            {
++                std::ofstream rout(ring_tmp, std::ios::trunc);
++                for (const auto& entry : ring) rout << entry << '\n';
++                rout.close();
++                if (rout) std::rename(ring_tmp.c_str(), ring_path.c_str());
++                else std::remove(ring_tmp.c_str());
++            }
+             double sum_p = 0.0, max_p = 0.0, sum_s = 0.0, max_s = 0.0;
+-            for (size_t idx = 0; idx < trace_count_; ++idx) {
+-                const auto& smp = trace_buf_[(start + idx) % cap];
++            for (size_t idx = 0; idx < count; ++idx) {
++                const auto& smp = buf[(start + idx) % cap];
+                 sum_p += smp.prim_us; max_p = std::max(max_p, static_cast<double>(smp.prim_us));
+                 sum_s += smp.shad_us; max_s = std::max(max_s, static_cast<double>(smp.shad_us));
+             }
+-            spdlog::info("Flushed {} 1kHz ESKF trace samples -> {} (prim avg={:.1f}/max={:.1f}us, shad avg={:.1f}/max={:.1f}us, odom_fail={})",
+-                         trace_count_, final_path.string(),
+-                         sum_p / trace_count_, max_p, sum_s / trace_count_, max_s, odom_write_fail_);
++            spdlog::info("Flushed {} 1kHz ESKF trace samples ({}) -> {} (prim avg={:.1f}/max={:.1f}us, shad avg={:.1f}/max={:.1f}us, odom_fail={})",
++                         count, reason ? reason : "unknown", final_path.string(),
++                         sum_p / count, max_p, sum_s / count, max_s, odom_fail);
+         } else {
+-            spdlog::warn("Failed writing 1kHz ESKF trace {}", final_path.string());
++            spdlog::warn("Failed writing 1kHz ESKF trace ({}) {}", reason ? reason : "unknown", final_path.string());
+             std::remove(tmp_path.c_str());
+         }
+     } catch (const std::exception& e) {
+-        spdlog::warn("Exception flushing 1kHz ESKF trace: {}", e.what());
++        spdlog::warn("Exception flushing 1kHz ESKF trace ({}): {}", reason ? reason : "unknown", e.what());
+     }
+ }
+ 
+@@ -180,22 +321,43 @@
+ 
+ void State_Diffusion::run() {
+     const auto t=diffusion::now();
+-    if(lowstate->isTimeout()) passive_=true;
++    bool timed_out=false;
++    std::array<float,4> quat{};
++    std::array<float,3> gyro{}, accel{};
++    std::array<float,29> q_snap{}, dq_snap{};
++    float joy_ly=0.f, joy_rx=0.f;
++    {
++        std::lock_guard<std::mutex> lock(lowstate->mutex_);
++        timed_out=lowstate->isTimeout();
++        const auto& imu=lowstate->msg_.imu_state();
++        const auto& iq=imu.quaternion();
++        const auto& ig=imu.gyroscope();
++        const auto& ia=imu.accelerometer();
++        for(size_t j=0;j<4;++j) quat[j]=iq[j];
++        for(size_t j=0;j<3;++j) {
++            gyro[j]=ig[j];
++            accel[j]=ia[j];
++        }
++        const auto& ms=lowstate->msg_.motor_state();
++        for(size_t i=0;i<29;++i) {
++            const auto& m=ms[motor_slot_[i]];
++            q_snap[i]=m.q()*signs_[i];
++            dq_snap[i]=m.dq()*signs_[i];
++        }
++        joy_ly=lowstate->joystick.ly();
++        joy_rx=lowstate->joystick.rx();
++    }
++    if(timed_out) passive_=true;
+ 
+     diffusion::Input in{};
+     std::memcpy(in.magic,"G1DPIN01",8);
+     in.token=session_;
+     in.stamp=t;
+-    const auto& imu=lowstate->msg_.imu_state();
+-    const auto& quat=imu.quaternion();
+-    const auto& gyro=imu.gyroscope();
+-    const auto& accel=imu.accelerometer();
+     for(size_t j=0;j<4;++j) { in.values[87+j]=quat[j]; if(!std::isfinite(quat[j])) passive_=true; }
+     for(size_t j=0;j<3;++j) { in.values[91+j]=gyro[j]; if(!std::isfinite(gyro[j])||std::abs(gyro[j])>6.f) passive_=true; }
+     if(2.f*(quat[1]*quat[1]+quat[2]*quat[2])>0.25f) passive_=true;
+     for(size_t i=0;i<29;++i) {
+-        const auto& m=lowstate->msg_.motor_state()[motor_slot_[i]];
+-        const float q=m.q()*signs_[i], dq=m.dq()*signs_[i];
++        const float q=q_snap[i], dq=dq_snap[i];
+         if(!std::isfinite(q)||!std::isfinite(dq)||std::abs(dq)>18.f||q<lo_[i]-.075f||q>hi_[i]+.075f)
+             passive_=true;
+         in.values[i]=q; in.values[29+i]=dq; in.values[58+i]=desired_[i];
+@@ -216,10 +378,10 @@
+         const auto a=std::abs(value);
+         return a<.18f?0.f:std::copysign(std::min(1.f,(a-.18f)/.82f),value);
+     };
+-    if(!fallback_ && !passive_ && t-last_input_>=20'000'000) {
++    if(!fallback_ && !passive_ && t>=next_input_ns_) {
+         if(first_response_ && t-first_response_>400'000'000) {
+-            in.values[94]=.55f*std::max(0.f,axis(lowstate->joystick.ly()));
+-            const float requested_yaw=.3f*axis(-lowstate->joystick.rx());
++            in.values[94]=.55f*std::max(0.f,axis(joy_ly));
++            const float requested_yaw=.3f*axis(-joy_rx);
+             const float dt=std::min(.04f,static_cast<float>(t-last_input_)*1e-9f);
+             yaw_command_=limitYawRelease(yaw_command_,requested_yaw,dt);
+             in.values[96]=yaw_command_;
+@@ -271,6 +433,7 @@
+             }
+         }
+         if(!diffusion::write(in)) returnToStand("policy input write failed");
++        next_input_ns_=nextInputDeadline(t,next_input_ns_);
+         last_input_=t;
+     }
+ 
+--- a/State_Diffusion.h
++++ b/State_Diffusion.h
+@@ -5,6 +5,9 @@
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
+ #include <vector>
+ 
+ #pragma pack(push, 1)
+@@ -22,22 +25,35 @@
+ class State_Diffusion final : public FSMState {
+ public:
+     State_Diffusion(int id, std::string name);
++    ~State_Diffusion();
+     void enter() override;
+     void run() override;
+     void exit() override;
+ private:
+     void returnToStand(const char* reason);
++    void traceWorker();
++    static void writeTraceBuffer(const std::vector<EskfTraceSample>& buf,
++                                 size_t count, size_t head, uint64_t session,
++                                 uint32_t odom_fail, const char* reason);
+     std::array<int,29> motor_slot_{};
+     std::array<float,29> target_{}, desired_{}, sent_{}, initial_{}, signs_{}, kp_{}, kd_{}, effort_{}, lo_{}, hi_{};
+     std::array<float,29> initial_kp_{}, initial_kd_{};
+     std::array<float,3> last_cmd_{};
+     uint64_t session_=0, last_input_=0, response_=0, response_depth_=0, first_response_=0, last_eskf_ns_=0;
++    uint64_t next_input_ns_=0;
+     float yaw_command_=0.f;
+-    bool fallback_=false, passive_=false;
++    bool fallback_=false, passive_=false, active_=false;
+     ImuLegESKF eskf_;
+     ImuLegESKF shadow_eskf_;
+-    std::vector<EskfTraceSample> trace_buf_;
++    std::vector<EskfTraceSample> trace_buf_, flush_buf_;
+     size_t trace_head_=0, trace_count_=0;
+     uint32_t trace_step_=0, odom_write_fail_=0;
++    std::mutex trace_mu_;
++    std::condition_variable trace_cv_;
++    std::thread trace_thread_;
++    bool trace_pending_=false, trace_stop_=false;
++    size_t flush_head_=0, flush_count_=0;
++    uint64_t flush_session_=0;
++    uint32_t flush_odom_fail_=0;
+ };
+ REGISTER_FSM(State_Diffusion)
+--- a/diagnostics/capture_step.py
++++ b/diagnostics/capture_step.py
+@@ -122,6 +122,33 @@
+         )), flush=True)
+ 
+ 
++def vision_arrays(session):
++    # Independent time axis, including samples older than the full motor trace.
++    try:
++        with (IPC/'vision_trace_v1.bin').open('rb') as f:
++            rows = np.fromfile(f, dtype='<u8', count=12000*10)
++    except FileNotFoundError:
++        return {}
++    except OSError as error:
++        print(f'Vision trace unavailable: {error}', flush=True)
++        return {}
++    if rows.size != 12000*10:
++        print('Incomplete vision trace', flush=True)
++        return {}
++    rows = rows.reshape(-1, 10)
++    valid = ((rows[:, 0] == session) & (rows[:, 1] == rows[:, 9]) &
++             (rows[:, 1] > 0) & (rows[:, 1] <= rows[:, 2]) & (rows[:, 2] <= rows[:, 3]) &
++             (rows[:, 4] > 0) & (rows[:, 7] <= rows[:, 2]) &
++             (rows[:, 4:7] <= rows[:, 5:8]).all(axis=1))
++    rows = rows[valid]
++    if not len(rows):
++        return {}
++    rows = rows[np.argsort(rows[:, 1])]
++    return dict(vision_source_ns=rows[:, 1], vision_start_ns=rows[:, 2],
++                vision_published_ns=rows[:, 3], vision_selected_ns=rows[:, 4:8],
++                vision_latest_valid_pixels=rows[:, 8].astype(np.uint16))
++
++
+ def capture_session(end, feedback):
+     inputs = deque(maxlen=CAPTURE_FRAMES)
+     outputs = deque(maxlen=CAPTURE_FRAMES)
+@@ -148,7 +175,7 @@
+         if action and action[1] == session and action[2] != result:
+             seen = time.monotonic_ns()
+             odom = packet(IPC / 'odom.bin', ODOM, b'G1DPOD01')
+-            if odom is not None and odom[1] != session:
++            if odom is not None and odom[1:3] != action[1:3]:
+                 odom = None
+             outputs.append((action, seen, odom))
+             result = action[2]
+@@ -191,6 +218,7 @@
+                     output_timing_ns=output_timing,
+                     target=np.asarray([action[4:] for action in actions], dtype=np.float32))
+         data.update(odom_arrays(odometry))
++        data.update(vision_arrays(session))
+         if feedback:
+             data.update(motor_arrays([motors.get(action[2]) for action in actions]))
+         pending = path.with_suffix('.pending')

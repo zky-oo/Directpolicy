@@ -1,0 +1,100 @@
+--- a/g1_nav3d_mapless/g1_nav3d_mapless/mapless_planner.py
++++ b/g1_nav3d_mapless/g1_nav3d_mapless/mapless_planner.py
+@@ -314,7 +314,7 @@
+                         nodes_cache[nk] = nb
+                         heapq.heappush(pq, (ng + h(nb), ng, nk))
+ 
+-        # Stage B: Mapless Frontier Exploration (Dijkstra flood-fill from start; fallback relaxes shadow bridge)
++        # Stage B: Mapless Frontier Exploration (Dijkstra flood-fill from start; retry may clear the blacklist only)
+         cross_floor = abs(goal_xyz[2] - start_xyz[2]) > 0.75
+ 
+         sx, sy = float(start_xyz[0]), float(start_xyz[1])
+@@ -322,7 +322,7 @@
+         d_sg = math.hypot(gx_f - sx, gy_f - sy)
+         ux, uy = ((gx_f - sx) / d_sg, (gy_f - sy) / d_sg) if d_sg > 0.5 else (1.0, 0.0)
+ 
+-        def run_frontier_search(bridge_max_override=None, bridge_dz_override=None):
++        def run_frontier_search():
+             p_map: Dict[NodeKey, Optional[NodeKey]] = {start_key: None}
+             e_map: Dict[NodeKey, int] = {start_key: start_node.terrain}
+             g_map: Dict[NodeKey, float] = {start_key: 0.0}
+@@ -353,7 +353,7 @@
+                     if not self._is_blacklisted(wx, wy, cn.z):
+                         f_nodes[ck] = (wx, wy, cn.z, gc, cn)
+                         by_xy.setdefault((cn.ix, cn.iy), []).append(ck)
+-                for nb, scost, et in self._neighbors(omap, cn, now, clear_cache, bridge_max_override=bridge_max_override, bridge_dz_override=bridge_dz_override):
++                for nb, scost, et in self._neighbors(omap, cn, now, clear_cache):
+                     nk: NodeKey = (nb.ix, nb.iy, nb.layer_idx)
+                     if nk in closed_l:
+                         continue
+@@ -415,13 +415,10 @@
+ 
+         parents, edge_terrains, nodes_cache, frontiers, best_proxy_key, exp = run_frontier_search()
+ 
+-        if best_proxy_key is None and not frontiers:
++        if best_proxy_key is None and not frontiers and self.blacklist:
+             self.blacklist.clear()
+             self.active_frontier = None
+-            parents, edge_terrains, nodes_cache, frontiers, best_proxy_key, exp2 = run_frontier_search(
+-                bridge_max_override=max(self.bridge_max_m, 0.35),
+-                bridge_dz_override=0.35,
+-            )
++            parents, edge_terrains, nodes_cache, frontiers, best_proxy_key, exp2 = run_frontier_search()
+             exp += exp2
+ 
+         if best_proxy_key is not None:
+@@ -430,6 +427,7 @@
+             return PlanResult(mode="direct", waypoints=wps, expansions=exp)
+ 
+         if not frontiers:
++            self.active_frontier = None
+             return PlanResult(mode="no_path", waypoints=[], expansions=exp)
+ 
+         frontiers.sort(key=lambda item: item[0])
+--- a/g1_nav3d_mapless/test/test_mapless_stack.py
++++ b/g1_nav3d_mapless/test/test_mapless_stack.py
+@@ -185,7 +185,7 @@
+     euclid = math.hypot(pts[-1, 0] - pts[0, 0], pts[-1, 1] - pts[0, 1])
+     assert plen <= euclid * 1.02, f"Expected string-pulled shortest path, got plen={plen:.3f} vs euclid={euclid:.3f}"
+ 
+-    # Fallback test when all frontiers blacklisted (exercises relaxed-bridge run_frontier_search path)
++    # No frontier exists and no blacklist retry is needed.
+     omap_fb = OnlineMultiLayerMap(res=0.10, confirm_hits=1)
+     omap_fb.ingest_scan(np.array([1.0, 1.0, 1.0]), _make_rect_pts(0.0, 2.0, 0.0, 2.0, -0.05), now=0.1)
+     omap_fb.update_dirty_chunks(None, now=0.1)
+@@ -194,3 +194,35 @@
+     p_fb = MaplessPlanner3D()
+     res_fb = p_fb.plan(omap_fb, (1.0, 1.0, 0.0), (5.0, 1.0, 0.0), now=0.2)
+     assert res_fb.mode == "no_path"
++
++
++def test_exhausted_frontiers_can_retry_without_exception():
++    m = OnlineMultiLayerMap(res=0.10, confirm_hits=1)
++    m.seed_robot_footprint((0., 0., 0.), now=0.)
++    m.update_dirty_chunks(None, now=0.1)
++    p = MaplessPlanner3D(bridge_max_m=0.25)
++    for node in m.iter_supports():
++        if node.is_frontier:
++            p.blacklist_point((*m.grid_to_world_xy(node.ix, node.iy), node.z))
++    assert p.blacklist
++    r = p.plan(m, (0., 0., 0.), (10., 0., 0.), now=0.1)
++    assert r.mode == "frontier" and r.waypoints
++
++
++def test_no_frontier_does_not_relax_bridge_limit():
++    m = OnlineMultiLayerMap(res=0.10, confirm_hits=1)
++    # Cell centres 2.05 -> 2.35 are 0.30 m apart.
++    a = _make_rect_pts(0.05, 2.05, 0.05, 2.05, -0.05, step=0.1)
++    b = _make_rect_pts(2.35, 4.05, 0.05, 2.05, -0.05, step=0.1)
++    m.ingest_scan(np.array([1., 1., 1.]), np.vstack([a, b]), now=0.1)
++    m.update_dirty_chunks(None, now=0.1)
++    for node in m.iter_supports():
++        node.is_frontier = False
++    args = (m, (0.55, 1.05, 0.), (3.55, 1.05, 0.), 0.1)
++    assert MaplessPlanner3D(bridge_max_m=0.35).plan(*args).mode == "direct"
++    p = MaplessPlanner3D(bridge_max_m=0.25)
++    p.active_frontier = (1.55, 1.05, 0.)
++    p.blacklist_point((5., 5., 0.))
++    r = p.plan(*args)
++    assert r.mode == "no_path" and not r.waypoints
++    assert p.active_frontier is None

@@ -1,0 +1,45 @@
+--- a/runtime.py
++++ b/runtime.py
+@@ -216,7 +216,7 @@
+         now=time.monotonic_ns()
+         stamp=msg.header.stamp.sec*1_000_000_000+msg.header.stamp.nanosec
+         age=ros_now-stamp
+-        if self.maps is None or (msg.width,msg.height)!=self.intrinsics[-2:]:
++        if self.maps is None or self.intrinsics is None or (msg.width,msg.height)!=self.intrinsics[-2:]:
+             self.error='CameraInfo and image shape differ'
+             return
+         if stamp<=self.latest_ros_stamp or not 0<=age<160_000_000:
+@@ -224,7 +224,8 @@
+             return
+         self.latest_ros_stamp=stamp
+         capture=now-age
+-        if capture-self.last_image<25_000_000:
++        # Clock conversion must preserve order. Valid 60 Hz frames are ~16.7 ms apart.
++        if capture<=self.last_image:
+             return
+         if msg.encoding not in ('16UC1','32FC1'):
+             self.error='Depth encoding requires raw 16UC1 or 32FC1'
+@@ -255,7 +256,8 @@
+                     return
+                 self.latest_native_stamp=capture
+                 self.configure((fx,0.,cx,0.,fy,cy,0.,0.,1.),width,height)
+-                if self.maps is None or capture-self.last_image<25_000_000:
++                # latest_native_stamp already rejects duplicate and out-of-order frames.
++                if self.maps is None:
+                     return
+                 raw=file.read(width*height*2+1)
+         except FileNotFoundError:
+@@ -322,11 +324,12 @@
+     def configure(self,k,width,height):
+         native_k=(k[0],k[4],k[2],k[5])
+         if (width,height)!=(480,270) or not np.allclose(native_k,self.expected_k,rtol=0,atol=.001):
+-            self.native_k=self.maps=None
++            self.native_k=self.maps=self.intrinsics=None
+             self.frames.clear()
+             self.error='Native D455 calibration differs from qualified heightmap camera'
+             return
+         self.native_k=native_k
++        self.intrinsics=tuple(k)+(width,height)
+         self.maps=True
+ 
+     def add_depth(self,depth,capture):

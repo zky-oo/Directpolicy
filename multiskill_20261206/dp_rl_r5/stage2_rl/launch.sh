@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export CUDA_VISIBLE_DEVICES=0,1
+exec /data/g1_stairs_work/multiskill_20261206/scripts/run_3090_data.sh   torchrun --nproc_per_node=2 --master_port=29532   /data/g1_stairs_work/multiskill_20261206/scripts/train_dp_rl.py   --stage rl   --init-from /data/g1_stairs_work/multiskill_20261206/dp_final_r4/student_final.pt   --critic-ckpt /data/g1_stairs_work/multiskill_20261206/dp_rl_r5/stage1_warmup/critic_warmup_final.pt   --output /data/g1_stairs_work/multiskill_20261206/dp_rl_r5/stage2_rl   --num-envs 48 --horizon 48   --max-iters 200 --save-interval 50   --actor-lr 8e-6 --actor-lr-min 2e-6 --critic-lr 1e-4   --sigma-lower 0.05 --sigma-upper 0.025   --ppo-epochs 2 --ppo-mb 128 --value-mb 512 --bc-batch 64   --clip-eps 0.15 --beta-kl 0.05 --lambda-bc 0.10   > /data/g1_stairs_work/multiskill_20261206/dp_rl_r5/stage2_rl/train.log 2>&1

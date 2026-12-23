@@ -1,0 +1,340 @@
+--- a/State_Diffusion.cpp
++++ b/State_Diffusion.cpp
+@@ -12,6 +12,14 @@
+ constexpr float yaw_release_rate = 0.6f;  // rad/s²
+ constexpr uint64_t max_action_depth_age_ns = 120'000'000;
+ constexpr size_t kTraceCapacity = 120000;
++
++// Keep the 50 Hz grid across normal 1 kHz tick jitter. After a stall
++// start a new grid instead of sending compressed catch-up requests.
++constexpr uint64_t nextInputDeadline(uint64_t now, uint64_t due) {
++    constexpr uint64_t period = 20'000'000;
++    constexpr uint64_t tick = 1'000'000;
++    return (due && now >= due && now - due <= tick ? due : now) + period;
++}
+ 
+ #pragma pack(push, 1)
+ struct EskfTraceHeader {
+@@ -77,6 +85,7 @@
+ void State_Diffusion::enter() {
+     session_=diffusion::now();
+     last_input_=response_=response_depth_=first_response_=0;
++    next_input_ns_=0;
+     last_eskf_ns_=session_;
+     yaw_command_=0.f;
+     last_cmd_.fill(0.f);
+@@ -216,7 +225,7 @@
+         const auto a=std::abs(value);
+         return a<.18f?0.f:std::copysign(std::min(1.f,(a-.18f)/.82f),value);
+     };
+-    if(!fallback_ && !passive_ && t-last_input_>=20'000'000) {
++    if(!fallback_ && !passive_ && t>=next_input_ns_) {
+         if(first_response_ && t-first_response_>400'000'000) {
+             in.values[94]=.55f*std::max(0.f,axis(lowstate->joystick.ly()));
+             const float requested_yaw=.3f*axis(-lowstate->joystick.rx());
+@@ -271,6 +280,7 @@
+             }
+         }
+         if(!diffusion::write(in)) returnToStand("policy input write failed");
++        next_input_ns_=nextInputDeadline(t,next_input_ns_);
+         last_input_=t;
+     }
+ 
+--- a/State_Diffusion.h
++++ b/State_Diffusion.h
+@@ -32,6 +32,7 @@
+     std::array<float,29> initial_kp_{}, initial_kd_{};
+     std::array<float,3> last_cmd_{};
+     uint64_t session_=0, last_input_=0, response_=0, response_depth_=0, first_response_=0, last_eskf_ns_=0;
++    uint64_t next_input_ns_=0;
+     float yaw_command_=0.f;
+     bool fallback_=false, passive_=false;
+     ImuLegESKF eskf_;
+--- a/diagnostics/capture_step.py
++++ b/diagnostics/capture_step.py
+@@ -122,6 +122,33 @@
+         )), flush=True)
+ 
+ 
++def vision_arrays(session):
++    # Independent time axis, including samples older than the full motor trace.
++    try:
++        with (IPC/'vision_trace_v1.bin').open('rb') as f:
++            rows = np.fromfile(f, dtype='<u8', count=12000*10)
++    except FileNotFoundError:
++        return {}
++    except OSError as error:
++        print(f'Vision trace unavailable: {error}', flush=True)
++        return {}
++    if rows.size != 12000*10:
++        print('Incomplete vision trace', flush=True)
++        return {}
++    rows = rows.reshape(-1, 10)
++    valid = ((rows[:, 0] == session) & (rows[:, 1] == rows[:, 9]) &
++             (rows[:, 1] > 0) & (rows[:, 1] <= rows[:, 2]) & (rows[:, 2] <= rows[:, 3]) &
++             (rows[:, 4] > 0) & (rows[:, 7] <= rows[:, 2]) &
++             (rows[:, 4:7] <= rows[:, 5:8]).all(axis=1))
++    rows = rows[valid]
++    if not len(rows):
++        return {}
++    rows = rows[np.argsort(rows[:, 1])]
++    return dict(vision_source_ns=rows[:, 1], vision_start_ns=rows[:, 2],
++                vision_published_ns=rows[:, 3], vision_selected_ns=rows[:, 4:8],
++                vision_latest_valid_pixels=rows[:, 8].astype(np.uint16))
++
++
+ def capture_session(end, feedback):
+     inputs = deque(maxlen=CAPTURE_FRAMES)
+     outputs = deque(maxlen=CAPTURE_FRAMES)
+@@ -148,7 +175,7 @@
+         if action and action[1] == session and action[2] != result:
+             seen = time.monotonic_ns()
+             odom = packet(IPC / 'odom.bin', ODOM, b'G1DPOD01')
+-            if odom is not None and odom[1] != session:
++            if odom is not None and odom[1:3] != action[1:3]:
+                 odom = None
+             outputs.append((action, seen, odom))
+             result = action[2]
+@@ -191,6 +218,7 @@
+                     output_timing_ns=output_timing,
+                     target=np.asarray([action[4:] for action in actions], dtype=np.float32))
+         data.update(odom_arrays(odometry))
++        data.update(vision_arrays(session))
+         if feedback:
+             data.update(motor_arrays([motors.get(action[2]) for action in actions]))
+         pending = path.with_suffix('.pending')
+--- a/native_depth/camera.cpp
++++ b/native_depth/camera.cpp
+@@ -131,6 +131,28 @@
+             target[2 * col + 1] = mm >> 8;
+         }
+     }
++}
++
++// Opt-in estimate only. Some backends report wall time in ms, others in us.
++// Never replace a delayed original with the current time or mix clock modes.
++std::int64_t estimate_capture_ns(std::int64_t backend, std::int64_t arrival,
++                                 std::int64_t exposure_us, std::int64_t global_ns,
++                                 std::int64_t wall_ns) {
++    const auto epoch = [](std::int64_t v) -> std::int64_t {
++        if (v >= 1000000000000LL && v < 4000000000000LL) return v * 1000000LL;
++        if (v >= 1000000000000000LL && v < 4000000000000000LL) return v * 1000LL;
++        return 0;
++    };
++    const auto b = epoch(backend);
++    const auto a = epoch(arrival);
++    if (!a || !b || exposure_us <= 0 || exposure_us > 66500 ||
++        b > a + 1000000LL || a - b > 30000000LL || a > wall_ns ||
++        wall_ns - a > 50000000LL || global_ns <= wall_ns - 100000000LL ||
++        global_ns >= wall_ns + 100000000LL) return 0;
++    // Driver timestamp approximates readout start. Optical offset still needs calibration.
++    const auto estimate = b - exposure_us * 500LL;
++    if (estimate > wall_ns || wall_ns - estimate >= 100000000LL) return 0;
++    return estimate;
+ }
+ 
+ void publish_local_depth(std::int64_t capture_ns, const sensor_msgs::msg::Image& image,
+@@ -181,6 +203,8 @@
+         node->declare_parameter<std::int64_t>("depth_fps", 30, startup_only),
+         node->declare_parameter<std::int64_t>("ros_depth_fps", 30, startup_only)};
+     rates.validate();
++    const bool estimate_local = node->declare_parameter<bool>("estimate_native_exposure_time", false, startup_only);
++    if (estimate_local) RCLCPP_WARN(node->get_logger(), "Experimental local UVC exposure time estimate. ROS stamps unchanged.");
+     rs2::context context;
+     const auto devices = context.query_devices();
+     if (devices.size() != 1) throw std::runtime_error("Expected one RealSense depth camera");
+@@ -230,7 +254,23 @@
+         info.header.stamp = image.header.stamp;
+         copy_depth(frame, image);
+         if (!rclcpp::ok()) break;
+-        publish_local_depth(capture_ns, image, info);
++        auto local_ns = capture_ns;
++        if (estimate_local) {
++            local_ns = 0;
++            if (frame.supports_frame_metadata(RS2_FRAME_METADATA_BACKEND_TIMESTAMP) &&
++                frame.supports_frame_metadata(RS2_FRAME_METADATA_TIME_OF_ARRIVAL) &&
++                frame.supports_frame_metadata(RS2_FRAME_METADATA_ACTUAL_EXPOSURE)) {
++                const auto backend = frame.get_frame_metadata(RS2_FRAME_METADATA_BACKEND_TIMESTAMP);
++                const auto arrival = frame.get_frame_metadata(RS2_FRAME_METADATA_TIME_OF_ARRIVAL);
++                const auto exposure = frame.get_frame_metadata(RS2_FRAME_METADATA_ACTUAL_EXPOSURE);
++                const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                    std::chrono::system_clock::now().time_since_epoch()).count();
++                local_ns = estimate_capture_ns(backend, arrival, exposure, capture_ns, wall);
++            }
++            if (!local_ns) RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 2000,
++                                               "Invalid UVC time or exposure. Skipping local depth.");
++        }
++        if (local_ns > 0) publish_local_depth(local_ns, image, info);
+         if (publish_ros) {
+             camera.publish(image, info);
+             if (metadata->get_subscription_count()) publish_metadata(frame, image.header, *metadata);
+--- a/runtime.py
++++ b/runtime.py
+@@ -110,6 +110,38 @@
+     return np.array([q[1],q[2],q[3],q[0]],dtype=np.float32)
+ 
+ 
++def pose_at_capture(history, capture_ns):
++    """Interpolate two already received poses. Never extrapolate or bridge a missed tick."""
++    t1, right = history[-1]
++    if capture_ns >= t1:
++        return right
++    for t0, left in reversed(history):
++        if t0 > capture_ns:
++            t1, right = t0, left
++            continue
++        if t0 == capture_ns:
++            return left
++        if t1 - t0 > 30_000_000:
++            return left if capture_ns - t0 <= t1 - capture_ns else right
++        u = (capture_ns - t0) / (t1 - t0)
++        p0, yaw0, dist0, q0, j0 = left
++        p1, yaw1, dist1, q1, j1 = right
++        # Shortest arc for the IMU (xyzw) and the separately accumulated odometry yaw.
++        dot = float(np.dot(q0, q1))
++        if dot < 0.0:
++            q1, dot = -q1, -dot
++        if dot > 0.9995:
++            q = q0 + u * (q1 - q0)
++        else:
++            angle = math.acos(dot)
++            q = math.sin((1.0-u)*angle)*q0 + math.sin(u*angle)*q1
++        q = q / np.linalg.norm(q)
++        yaw = math.remainder(yaw0 + u * math.remainder(yaw1 - yaw0, math.tau), math.tau)
++        return (p0 + u * (p1 - p0), yaw, dist0 + u * (dist1 - dist0),
++                q, j0 + u * (j1 - j0))
++    return history[0][1]
++
++
+ def publish(path,data):
+     pending=path.with_suffix('.pending')
+     pending.write_bytes(data)
+@@ -190,6 +222,10 @@
+         self.latest_ros_stamp=0
+         self.latest_native_stamp=0
+         self._last_native_stat=None
++        self._native_retry_ns=0
++        self.native_deferred=0
++        self.native_retried=0
++        self.native_future_rejected=0
+         self.received=0
+         self.error='Waiting for real Depth and CameraInfo'
+ 
+@@ -239,7 +275,8 @@
+         try:
+             st=path.stat()
+             native_stat=(st.st_ino,st.st_mtime_ns,st.st_size)
+-            if native_stat==self._last_native_stat:
++            retry=native_stat==self._last_native_stat
++            if retry and (not self._native_retry_ns or time.monotonic_ns()<self._native_retry_ns):
+                 return
+             with path.open('rb') as file:
+                 header=file.read(LOCAL_DEPTH.size)
+@@ -247,13 +284,26 @@
+                     self.error='Incomplete local depth header'
+                     return
+                 self._last_native_stat=native_stat
++                self._native_retry_ns=0
+                 magic,capture,width,height,fx,fy,cx,cy=LOCAL_DEPTH.unpack(header)
+                 if capture<=self.latest_native_stamp:
+                     return
+                 age=time.monotonic_ns()-capture
++                if magic==b'G1DPDEP1' and (width,height)==(480,270) and age<0:
++                    # A future stamp is never used. Re-poll the current file for at
++                    # most one 30 Hz period. A newer inode always takes priority.
++                    if age>=-33_333_333:
++                        self._native_retry_ns=capture
++                        self.native_deferred+=1
++                    else:
++                        self.native_future_rejected+=1
++                    self.error='Native capture timestamp ahead of monotonic clock'
++                    return
+                 if magic!=b'G1DPDEP1' or (width,height)!=(480,270) or not 0<=age<160_000_000:
+                     self.error='Invalid or stale local depth frame'
+                     return
++                if retry:
++                    self.native_retried+=1
+                 self.latest_native_stamp=capture
+                 self.configure((fx,0.,cx,0.,fy,cy,0.,0.,1.),width,height)
+                 # latest_native_stamp already rejects duplicate and out-of-order frames.
+@@ -464,7 +514,7 @@
+                 return None
+             depth_m,valid,k,depth_stamp=depth
+             if depth_stamp!=self.last_depth_stamp:
+-                _,cap_pose=min(self.pose_ring,key=lambda entry:abs(entry[0]-depth_stamp))
++                cap_pose=pose_at_capture(self.pose_ring,depth_stamp)
+                 tracker.add_depth(depth_stamp*1e-9,depth_m,valid,k,cap_pose,camera=CAMERA_HM)
+                 self.last_depth_stamp=depth_stamp
+             vision=tracker.query(stamp*1e-9)
+@@ -517,10 +567,46 @@
+         return OUTPUT.pack(b'G1DPOUT1',token,stamp,depth_stamp,*target)
+ 
+ 
++def open_vision_trace(ipc):
++    # The recorder copies completed rows after a session. Allocate once in tmpfs.
++    import tempfile
++    fd, name = tempfile.mkstemp(dir=ipc)
++    try:
++        with os.fdopen(fd, 'w+b') as f:
++            size = 12000 * 10 * 8
++            if hasattr(os, 'posix_fallocate'):
++                os.posix_fallocate(f.fileno(), 0, size)
++            else:
++                f.write(bytes(size))
++                f.flush()
++            ring = np.memmap(f, mode='r+', dtype='<u8', shape=(12000, 10))
++        # A restart creates a fresh inode without truncating an active reader's map.
++        os.replace(name, ipc / 'vision_trace_v1.bin')
++        return ring
++    finally:
++        Path(name).unlink(missing_ok=True)
++
++
++def trace_vision(ring, index, token, stamp, start, published, tracker):
++    # Invalidate the commit stamp while overwriting a slot. Times are monotonic ns.
++    row = ring[index % len(ring)]
++    row[9] = 0
++    row[0:4] = token, stamp, start, published
++    row[4:8] = [round(float(t) * 1e9) for t in tracker.selected[0]]
++    row[8] = np.count_nonzero(tracker.selected[3][-1, 3])
++    row[9] = stamp
++
++
+ def serve(ipc,rclpy,node,camera,policy,engine,speed_qualified,timing,mapping_verified,axis_check_required,native_depth):
+     stop=Event()
+     camera_errors=[]
+     axes_ready=False
++    vision_trace=None
++    if policy.pointmap_tracker is not None:
++        try:
++            vision_trace=open_vision_trace(ipc)
++        except (OSError,ValueError,MemoryError) as error:
++            print(f'Vision trace unavailable: {error}',flush=True)
+ 
+     def receive_depth():
+         nonlocal axes_ready
+@@ -572,6 +658,10 @@
+                             physical_joint_mapping_verified=axes_ready if axis_check_required else None,
+                             latency_qualified=speed_qualified,depth_received=camera.received,
+                             depth_history=len(camera.frames),error=camera.error,bench=timing,
++                            vision_trace_enabled=vision_trace is not None,
++                            native_deferred=camera.native_deferred,
++                            native_retried=camera.native_retried,
++                            native_future_rejected=camera.native_future_rejected,
+                             camera_class=type(camera).__name__,det_z0=policy.det_z0,move_prev_weight=policy.move_prev_weight,phase_lead_steps=policy.phase_lead_steps,actions=counts,odom_stats=odom_stats)
+                 publish(ipc/'status.json',json.dumps(status).encode())
+                 next_status=now+1_000_000_000
+@@ -658,6 +748,13 @@
+             if targets is not None:
+                 publish(ipc/'output.bin',targets)
+                 counts['outputs']+=1
++                if vision_trace is not None:
++                    try:
++                        trace_vision(vision_trace,counts['outputs']-1,item[1],item[2],
++                                     start,time.monotonic_ns(),policy.pointmap_tracker)
++                    except (OSError,ValueError,TypeError,IndexError,OverflowError,MemoryError) as error:
++                        print(f'Vision trace disabled: {error}',flush=True)
++                        vision_trace=None
+         if camera_errors:
+             raise RuntimeError('Depth receiver failed') from camera_errors[0]
+     finally:

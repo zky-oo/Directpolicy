@@ -1,0 +1,125 @@
+--- a/native_depth/camera.cpp
++++ b/native_depth/camera.cpp
+@@ -131,6 +131,28 @@
+             target[2 * col + 1] = mm >> 8;
+         }
+     }
++}
++
++// Opt-in estimate only. Some backends report wall time in ms, others in us.
++// Never replace a delayed original with the current time or mix clock modes.
++std::int64_t estimate_capture_ns(std::int64_t backend, std::int64_t arrival,
++                                 std::int64_t exposure_us, std::int64_t global_ns,
++                                 std::int64_t wall_ns) {
++    const auto epoch = [](std::int64_t v) -> std::int64_t {
++        if (v >= 1000000000000LL && v < 4000000000000LL) return v * 1000000LL;
++        if (v >= 1000000000000000LL && v < 4000000000000000LL) return v * 1000LL;
++        return 0;
++    };
++    const auto b = epoch(backend);
++    const auto a = epoch(arrival);
++    if (!a || !b || exposure_us <= 0 || exposure_us > 66500 ||
++        b > a + 1000000LL || a - b > 30000000LL || a > wall_ns ||
++        wall_ns - a > 50000000LL || global_ns <= wall_ns - 100000000LL ||
++        global_ns >= wall_ns + 100000000LL) return 0;
++    // Driver timestamp approximates readout start. Optical offset still needs calibration.
++    const auto estimate = b - exposure_us * 500LL;
++    if (estimate > wall_ns || wall_ns - estimate >= 100000000LL) return 0;
++    return estimate;
+ }
+ 
+ void publish_local_depth(std::int64_t capture_ns, const sensor_msgs::msg::Image& image,
+@@ -181,6 +203,8 @@
+         node->declare_parameter<std::int64_t>("depth_fps", 30, startup_only),
+         node->declare_parameter<std::int64_t>("ros_depth_fps", 30, startup_only)};
+     rates.validate();
++    const bool estimate_local = node->declare_parameter<bool>("estimate_native_exposure_time", false, startup_only);
++    if (estimate_local) RCLCPP_WARN(node->get_logger(), "Experimental local UVC exposure time estimate. ROS stamps unchanged.");
+     rs2::context context;
+     const auto devices = context.query_devices();
+     if (devices.size() != 1) throw std::runtime_error("Expected one RealSense depth camera");
+@@ -230,7 +254,23 @@
+         info.header.stamp = image.header.stamp;
+         copy_depth(frame, image);
+         if (!rclcpp::ok()) break;
+-        publish_local_depth(capture_ns, image, info);
++        auto local_ns = capture_ns;
++        if (estimate_local) {
++            local_ns = 0;
++            if (frame.supports_frame_metadata(RS2_FRAME_METADATA_BACKEND_TIMESTAMP) &&
++                frame.supports_frame_metadata(RS2_FRAME_METADATA_TIME_OF_ARRIVAL) &&
++                frame.supports_frame_metadata(RS2_FRAME_METADATA_ACTUAL_EXPOSURE)) {
++                const auto backend = frame.get_frame_metadata(RS2_FRAME_METADATA_BACKEND_TIMESTAMP);
++                const auto arrival = frame.get_frame_metadata(RS2_FRAME_METADATA_TIME_OF_ARRIVAL);
++                const auto exposure = frame.get_frame_metadata(RS2_FRAME_METADATA_ACTUAL_EXPOSURE);
++                const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                    std::chrono::system_clock::now().time_since_epoch()).count();
++                local_ns = estimate_capture_ns(backend, arrival, exposure, capture_ns, wall);
++            }
++            if (!local_ns) RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 2000,
++                                               "Invalid UVC time or exposure. Skipping local depth.");
++        }
++        if (local_ns > 0) publish_local_depth(local_ns, image, info);
+         if (publish_ros) {
+             camera.publish(image, info);
+             if (metadata->get_subscription_count()) publish_metadata(frame, image.header, *metadata);
+--- a/runtime.py
++++ b/runtime.py
+@@ -190,6 +190,10 @@
+         self.latest_ros_stamp=0
+         self.latest_native_stamp=0
+         self._last_native_stat=None
++        self._native_retry_ns=0
++        self.native_deferred=0
++        self.native_retried=0
++        self.native_future_rejected=0
+         self.received=0
+         self.error='Waiting for real Depth and CameraInfo'
+ 
+@@ -239,7 +243,8 @@
+         try:
+             st=path.stat()
+             native_stat=(st.st_ino,st.st_mtime_ns,st.st_size)
+-            if native_stat==self._last_native_stat:
++            retry=native_stat==self._last_native_stat
++            if retry and (not self._native_retry_ns or time.monotonic_ns()<self._native_retry_ns):
+                 return
+             with path.open('rb') as file:
+                 header=file.read(LOCAL_DEPTH.size)
+@@ -247,13 +252,26 @@
+                     self.error='Incomplete local depth header'
+                     return
+                 self._last_native_stat=native_stat
++                self._native_retry_ns=0
+                 magic,capture,width,height,fx,fy,cx,cy=LOCAL_DEPTH.unpack(header)
+                 if capture<=self.latest_native_stamp:
+                     return
+                 age=time.monotonic_ns()-capture
++                if magic==b'G1DPDEP1' and (width,height)==(480,270) and age<0:
++                    # A future stamp is never used. Re-poll the current file for at
++                    # most one 30 Hz period. A newer inode always takes priority.
++                    if age>=-33_333_333:
++                        self._native_retry_ns=capture
++                        self.native_deferred+=1
++                    else:
++                        self.native_future_rejected+=1
++                    self.error='Native capture timestamp ahead of monotonic clock'
++                    return
+                 if magic!=b'G1DPDEP1' or (width,height)!=(480,270) or not 0<=age<160_000_000:
+                     self.error='Invalid or stale local depth frame'
+                     return
++                if retry:
++                    self.native_retried+=1
+                 self.latest_native_stamp=capture
+                 self.configure((fx,0.,cx,0.,fy,cy,0.,0.,1.),width,height)
+                 # latest_native_stamp already rejects duplicate and out-of-order frames.
+@@ -572,6 +590,9 @@
+                             physical_joint_mapping_verified=axes_ready if axis_check_required else None,
+                             latency_qualified=speed_qualified,depth_received=camera.received,
+                             depth_history=len(camera.frames),error=camera.error,bench=timing,
++                            native_deferred=camera.native_deferred,
++                            native_retried=camera.native_retried,
++                            native_future_rejected=camera.native_future_rejected,
+                             camera_class=type(camera).__name__,det_z0=policy.det_z0,move_prev_weight=policy.move_prev_weight,phase_lead_steps=policy.phase_lead_steps,actions=counts,odom_stats=odom_stats)
+                 publish(ipc/'status.json',json.dumps(status).encode())
+                 next_status=now+1_000_000_000

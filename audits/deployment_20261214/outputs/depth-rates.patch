@@ -1,0 +1,87 @@
+--- a/native_depth/camera.cpp
++++ b/native_depth/camera.cpp
+@@ -8,6 +8,7 @@
+ #include <tf2_ros/static_transform_broadcaster.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdint>
+@@ -23,7 +24,22 @@
+ namespace {
+ constexpr int width = 480;
+ constexpr int height = 270;
+-constexpr int frames_per_second = 30;
++// Depth is sampled once. ROS can publish every capture or every second capture.
++struct DepthRates {
++    std::int64_t native_fps;
++    std::int64_t ros_fps;
++
++    void validate() const {
++        if ((native_fps != 30 && native_fps != 60) ||
++            (ros_fps != 30 && ros_fps != 60) || ros_fps > native_fps) {
++            throw std::invalid_argument("Expected depth_fps/ros_depth_fps of 30/30, 60/30 or 60/60");
++        }
++    }
++
++    int ros_stride(int actual_fps) const {
++        return actual_fps == 60 && ros_fps == 30 ? 2 : 1;
++    }
++};
+ constexpr auto optical_frame = "camera_depth_optical_frame";
+ const std::filesystem::path shared_depth = "/dev/shm/g1_native_depth/frame.bin";
+ 
+@@ -37,7 +53,8 @@
+ #pragma pack(pop)
+ static_assert(sizeof(LocalDepthHeader) == 36);
+ 
+-rs2::video_stream_profile depth_profile(const rs2::depth_sensor& sensor, const rclcpp::Logger& logger) {
++rs2::video_stream_profile depth_profile(const rs2::depth_sensor& sensor, const rclcpp::Logger& logger,
++                                       int frames_per_second) {
+     std::vector<rs2::video_stream_profile> candidates;
+     std::ostringstream available;
+     for (const auto& stream : sensor.get_stream_profiles()) {
+@@ -49,7 +66,9 @@
+             available << video.fps();
+         }
+     }
+-    for (const int preferred_fps : {frames_per_second, 15, 60}) {
++    // Preserve the original 30 Hz fallback order. For 60 Hz try 30 before 15.
++    const auto preferences = frames_per_second == 60 ? std::array{60, 30, 15} : std::array{30, 15, 60};
++    for (const int preferred_fps : preferences) {
+         for (const auto& video : candidates) {
+             if (video.fps() == preferred_fps) {
+                 if (preferred_fps != frames_per_second) {
+@@ -156,13 +175,20 @@
+ }
+ 
+ void run(const std::shared_ptr<rclcpp::Node>& node) {
++    rcl_interfaces::msg::ParameterDescriptor startup_only;
++    startup_only.read_only = true;
++    const DepthRates rates{
++        node->declare_parameter<std::int64_t>("depth_fps", 30, startup_only),
++        node->declare_parameter<std::int64_t>("ros_depth_fps", 30, startup_only)};
++    rates.validate();
+     rs2::context context;
+     const auto devices = context.query_devices();
+     if (devices.size() != 1) throw std::runtime_error("Expected one RealSense depth camera");
+     auto sensor = devices.front().first<rs2::depth_sensor>();
+-    const auto video = depth_profile(sensor, node->get_logger());
++    const auto video = depth_profile(sensor, node->get_logger(), static_cast<int>(rates.native_fps));
+     const int actual_fps = video.fps();
+-    const int ros_fps = actual_fps >= 60 ? actual_fps / 2 : actual_fps;
++    const int ros_stride = rates.ros_stride(actual_fps);
++    const int ros_fps = actual_fps / ros_stride;
+     sensor.set_option(RS2_OPTION_GLOBAL_TIME_ENABLED, 1);
+     sensor.set_option(RS2_OPTION_FRAMES_QUEUE_SIZE, 1);
+     rs2::frame_queue latest(1);
+@@ -209,7 +235,7 @@
+             camera.publish(image, info);
+             if (metadata->get_subscription_count()) publish_metadata(frame, image.header, *metadata);
+         }
+-        if (actual_fps >= 60) publish_ros = !publish_ros;
++        if (ros_stride == 2) publish_ros = !publish_ros;
+         executor.spin_some(std::chrono::milliseconds(1));
+     }
+     sensor.stop();

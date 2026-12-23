@@ -56,8 +56,7 @@ from train_dp_ddp_r5 import (
     move,
     save_ckpt,
 )
-from diffusion import Diffusion
-from train_dp_ddp import losses
+from policy import Diffusion, losses
 
 
 def apply_r6_augmentations(batch: dict, norm_s_mean: torch.Tensor, norm_s_std: torch.Tensor) -> None:
@@ -114,7 +113,7 @@ def make_r6_sampler(ds: MultiSkillPointMapDataset, batch_size: int, pair_ratio: 
         sg = str(row.get('source_group', ''))
         if sg == 'r6_sim2real_dr':
             r6_pools[sk].extend(ids.tolist())
-        elif sg in ('dagger_r5', 'dagger_r4', 'dagger_r2', 'dagger_r1') or 'dagger' in sg:
+        elif str(row.get('source', '')) in ('dagger', 'flat_step_onset', 'flat_r2') or '/dagger_' in str(row.get('h5_path', '')):
             r5_pools[sk].extend(ids.tolist())
         else:
             base_pools[sk].extend(ids.tolist())
