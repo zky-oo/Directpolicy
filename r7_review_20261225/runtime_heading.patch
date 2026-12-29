@@ -1,0 +1,70 @@
+--- a/audits/deployment_20261214/snapshots/G1-1214-independent-review/candidate/runtime.py
++++ b/audits/deployment_20261214/snapshots/G1-1214-independent-review/candidate/runtime.py
+@@ -584,6 +584,49 @@
+         self.error=''
+ 
+ 
++def course_command(request, yaw, reference=0., gain=.5, cap=.28, offset_y=0., lateral_gain=0.):
++    """Only hold course on straight forward requests. Preserve turns and stops."""
++    out = np.array(request, copy=True)
++    e = np.asarray(reference) - np.asarray(yaw)
++    correction = np.clip(gain * np.arctan2(np.sin(e), np.cos(e)) - lateral_gain * offset_y, -cap, cap)
++    straight = (out[..., 0] > 0.) & (out[..., 1] == 0.) & (out[..., 2] == 0.)
++    out[..., 2] = np.where(straight, correction, out[..., 2])
++    return out
++
++
++class HeadingHold:
++    """Single-robot relative heading, renewed when a manual turn or stop ends."""
++    def __init__(self,lateral_gain=0.):
++        self.reference=0.
++        self.active=False
++        self.reanchor=False
++        self.origin=np.zeros(2)
++        self.previous=np.zeros(2)
++        self.offset_y=0.
++        self.lateral_gain=lateral_gain
++
++    def step(self,request,yaw,valid=True,position=None):
++        vx,vy,w=request
++        prev=self.previous
++        if self.lateral_gain:
++            self.previous=np.asarray(position[:2],dtype=float).copy()
++        straight=vx>0. and vy==0. and w==0.
++        if not straight or not valid:
++            self.reanchor |= self.active or not valid or w!=0. or vy!=0. or vx<0
++            self.active=False
++            self.offset_y=0.
++            return request.copy()
++        if self.reanchor:
++            self.reference=yaw
++            self.origin=self.previous.copy()
++            prev=self.previous
++            self.reanchor=False
++        self.active=True
++        delta=prev-self.origin
++        self.offset_y=delta[1]*np.cos(self.reference)-delta[0]*np.sin(self.reference)
++        return course_command(request,yaw,self.reference,offset_y=self.offset_y,lateral_gain=self.lateral_gain)
++
++
+ class Policy:
+     def __init__(self,fields,cfg,heightmap_tracker=None,pointmap_tracker=None,det_z0=False,
+                  move_prev_weight=None,phase_lead_steps=None):
+@@ -620,6 +663,7 @@
+         q,dq,last,quat,gyro,cmd=np.split(np.asarray(value,np.float32),(29,58,87,91,94))
+         if token!=self.session or stamp-self.last>45_000_000:
+             self.session=token
++            self.course=HeadingHold(0.0)
+             if self.heightmap_tracker is not None:
+                 self.heightmap_tracker.reset()
+             if self.pointmap_tracker is not None:
+@@ -645,6 +689,9 @@
+             pose=tracker.record_pose(fk[:6].reshape(2,3),fk[6:12].reshape(2,3),
+                                      imu_xyzw(quat/norm),q,external_odom=external_odom)
+             self.pose_ring.append((stamp,pose))
++            raw_cmd=cmd.copy()
++            cmd=self.course.step(raw_cmd,tracker.yaw_o,external_odom is not None,tracker.pos_o)
++            self.course_sample=(stamp,raw_cmd,cmd.copy(),tracker.yaw_o,self.course.reference,self.course.active)
+             if depth is None:
+                 self.history.clear()
+                 self.previous=None
