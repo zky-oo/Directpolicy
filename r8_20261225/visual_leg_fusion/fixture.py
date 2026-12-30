@@ -8,6 +8,11 @@ LENGTH=16.
 N_STEPS=11
 
 
+def pair(index,args):
+    # Swap *terrain geometry*, not lane seeds, starts, levels, or controller.
+    return PAIRS[index ^ int(args.cross_width)]
+
+
 def prepare(args,environment,cam):
     from holosoma.simulator.shared.terrain import Terrain
     import pointmap_sparse as pm
@@ -17,7 +22,7 @@ def prepare(args,environment,cam):
     sign=1 if args.terrain=='stairs_up' else -1
     def build(self,z,difficulty):
         idx=round(difficulty*4)
-        h,w=PAIRS[idx]
+        h,w=pair(idx,args)
         cell=z.horizontal_scale
         heights=z.height_field_raw
         if abs(cell-.05)>1e-6 or heights.shape[0]!=320 or abs(h/z.vertical_scale-round(h/z.vertical_scale))>1.e-5:
@@ -66,7 +71,7 @@ def extract(trial,result):
     rows=[]
     for j,row in enumerate(result['rows']):
         idx=row['level']
-        height,width=PAIRS[idx]
+        height,width=pair(idx,trial.args)
         center=(idx+.5)*LENGTH
         if abs(pos[0,j,0]-center)>1.:
             raise RuntimeError(('unexpected spawn',j,center,pos[0,j,:3]))

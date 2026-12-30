@@ -50,11 +50,7 @@ def one(task):
         ref=rel(root[slots[j],:3].astype('d'),root[current,:3],angle(root[current,[6,3,4,5]]))
         stance=rel(orig[j],p[j],yaw[j])
         est=rel(old[:,:3],cur[:3],angle(cur[3:7]))
-        newest=rel(old[:,:3],old[-1,:3],angle(old[-1,3:7]))
-        chg=angle(root[slots[j,-1],[6,3,4,5]])-angle(root[current,[6,3,4,5]])
-        new=np.stack([newest[:,0]*np.cos(chg)-newest[:,1]*np.sin(chg),
-                      newest[:,0]*np.sin(chg)+newest[:,1]*np.cos(chg),newest[:,2]],1)+stance[-1]
-        rows.append((current,np.stack((stance-ref,est-ref,new-ref))*100.,cur[:19]))
+        rows.append((current,np.stack((stance-ref,est-ref))*100.,cur[:19]))
     eig=s.mineig()
     if eig< -1.e-8: raise AssertionError(eig)
     s.close()

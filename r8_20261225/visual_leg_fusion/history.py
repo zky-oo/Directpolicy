@@ -23,6 +23,8 @@ def relative_patch(selected, current_pos, current_yaw, floor, when, captures, al
     old=np.asarray(old,dtype=np.float64)
     original_yaw=np.asarray(original_yaw,dtype=np.float64)
     times=np.asarray(times,dtype=np.float64)
+    current_pos=np.asarray(current_pos,dtype=np.float64)
+    if current_pos.shape!=(3,) or np.shape(frames)!=(4,4,54,96): return None,'shape'
     if z.shape!=(4,4) or times.shape!=(4,) or old.shape!=(4,3) or original_yaw.shape!=(4,):
         return None,'shape'
     if not (np.isfinite(z).all() and np.isfinite(old).all() and np.isfinite(times).all()
@@ -61,6 +63,7 @@ def parse_snapshot(payload,when,wall_now,times,session_start):
     v=np.frombuffer(payload,dtype='<f8')
     if not np.isfinite(v).all() or v[0]!=81203. or v[1]<1. or v[4]!=(len(v)-5)//10:
         return None,'header'
+    if v[1]!=np.floor(v[1]) or v[2]<0 or v[3]<v[2]: return None,'header'
     if not np.isfinite([when,wall_now,session_start]).all() or session_start<0:
         return None,'session'
     if wall_now-v[3]>.08 or wall_now<v[3] or when>wall_now+1e-6 or wall_now-when>.10:
@@ -68,6 +71,7 @@ def parse_snapshot(payload,when,wall_now,times,session_start):
     a=v[5:].reshape(-1,10)
     # Columns are native acquisition key, corrected acquisition time,
     # navigation position, yaw, accepted flag, and XYZ mode support.
+    if (a[:,7:]< -1.e-6).any() or (a[:,7:]>1.000001).any(): return None,'support'
     keys=a[:,0]; stamped=a[:,1]
     if (np.diff(keys)<=0).any() or (np.diff(stamped)<=0).any() or stamped[-1]>v[3] or stamped[0]<v[2]-1e-6:
         return None,'order'

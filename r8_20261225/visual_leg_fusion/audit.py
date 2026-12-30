@@ -21,7 +21,12 @@ def clocks(src,exe):
     def to_ns(y):
         return y*np.where(y<4e12,10**6,10**3)
     age=(w-g)*1e-6
+    crosses=np.flatnonzero(np.diff(d%(2**32))<0)+1
+    transitions=[dict(seq=int(i[k]),before_us=int(d[k-1]),after_us=int(d[k]),
+                     gap_frames=int(i[k]-i[k-1]),native_gap_ms=float(g[k]-g[k-1])*1e-6,
+                     native_age_ms=stats(age[max(0,k-30):k+31]),code=int(code[k])) for k in crosses]
     return dict(n=len(m),seconds=round((m[-1]-m[0])*1e-9,4),frame_interval_ms=stats(np.diff(m)*1e-6),
+        counter_rollovers=transitions,native_interval_ms=stats(np.diff(g)*1e-6),
         frame_number_gap=int(np.sum(np.diff(i)!=1)),native_age_ms=stats(age),
         native_future=int((age<0).sum()),native_future_over_1_frame=int((age<-33.333333).sum()),
         device_interval_ms=stats((np.diff(d)%(2**32))*.001),mid_to_readout_ms=stats(((d-h)%(2**32))*.001),
@@ -58,6 +63,10 @@ if __name__=='__main__':
     p=argparse.ArgumentParser()
     p.add_argument('folder',type=Path)
     p.add_argument('--clock-replay',type=Path)
+    p.add_argument('--with-twin',action='store_true')
     ns=p.parse_args()
     result=clocks(ns.folder/'metadata.txt',ns.clock_replay.resolve()) if ns.clock_replay else observer(ns.folder)
+    if ns.with_twin:
+        if ns.clock_replay: p.error('twin requires a live observation')
+        result=dict(observer=result,twin=json.loads((ns.folder/'twin.json').read_text()))
     print(json.dumps(result,indent=2,allow_nan=False))

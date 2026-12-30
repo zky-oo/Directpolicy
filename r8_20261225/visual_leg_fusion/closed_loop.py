@@ -218,8 +218,10 @@ def execute():
     p.add_argument('--levels',default='')
     p.add_argument('--out',type=Path,required=True)
     p.add_argument('--fixture',action='store_true')
+    p.add_argument('--cross-width',action='store_true')
     p.add_argument('--dump',choices=['trace_down','trace_up'])
     args=p.parse_args()
+    if args.cross_width and not args.fixture: p.error('--cross-width requires --fixture')
     for path,sha in ((Path(dp.__file__),SHA_EVAL),(CKPT,SHA_CKPT),(NORM,SHA_NORM)):
         if n6.sha256_file(path)!=sha: raise RuntimeError('unexpected file '+str(path))
     tr=Trial(args)
@@ -252,7 +254,9 @@ def execute():
     identity=n6.capture_runtime_identity(seen[0],CKPT,NORM,args.terrain,args.delay,args.seed,sys.argv[1:],SHA_NORM)
     results.update(mode=args.mode,seed=args.seed,imu_note='500Hz physics velocity difference with noise and bias',
                    checks=tr.finish(),runtime=identity)
-    if args.fixture: results['uniform_11']=fixture.extract(tr,results)
+    if args.fixture:
+        results['uniform_11']=fixture.extract(tr,results)
+        results['cross_width']=args.cross_width
     results['schedule']='fixed_full_stick' if args.fixture else 'native_randomized'
     results['camera']=dict(xyz_m=CAM['xyz_m'],rpy_deg=CAM['rpy_deg'])
     results['evaluator']=SHA_EVAL

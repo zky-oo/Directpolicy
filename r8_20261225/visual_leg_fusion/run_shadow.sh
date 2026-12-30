@@ -44,5 +44,6 @@ nice -n 8 python3 -B "$here/camera_probe.py" "$seconds" |
 if [[ "$mode" == --twin ]]; then wait "$helper" || code=8; fi
 cat meta.txt >&2
 if ((code)); then exit "$code"; fi
-python3 -B "$here/audit.py" "$work"
-if [[ "$mode" == --twin ]]; then cat twin.json; fi
+extra=()
+if [[ "$mode" == --twin ]]; then extra+=(--with-twin); fi
+python3 -B "$here/audit.py" "$work" "${extra[@]}"
