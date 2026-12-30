@@ -16,6 +16,7 @@ import numpy as np
 from fusion import Stream,calibration
 from replay import metrics,rel,angle
 from history import relative_patch
+from treads import StairGuard
 from pointmap_sparse import align_np
 
 CKPT=project/'directpolicy_r8_v3_frozen/student_final.pt'
@@ -49,6 +50,7 @@ class Trial:
         self.imu_log=[]; self.samples=[[] for f in self.fs]
         self.slots=[[] for f in self.fs]
         self.travel=np.zeros(self.n)
+        self.patterns=[StairGuard() for _ in self.fs]
 
     def imu(self,root,q,dq):
         v=root[:,7:10].astype('d')
@@ -143,10 +145,12 @@ class Trial:
         if len(hist)>=4 and hist[-1,1]==1 and (hist[:,1]==1).mean()>=.75:
             sp=np.mean(hist[:,2:]>.65,axis=0)
             ok=sp[2]>=.65
-            if mode in ('gated','original'):
+            if mode in ('gated','stairs','original'):
                 axes='xyz' if min(sp[:2])>.50 else ('xz' if sp[0]>.40 else 'z')
         candidate,why=(relative_patch(tr.selected,tr.pos_o,tr.yaw_o,tr.floor,when,
                          np.c_[caps[:,:3],angle(caps[:,3:7])],align_np,axes) if ok else (None,'weak'))
+        if mode=='stairs' and not self.patterns[eid].update(times[-1],online.maps[eid][-1]):
+            candidate,why=None,'no_repeated_stairs'
         applied=axes if candidate is not None else why
         self.applied[applied]+=1
         if candidate is not None and mode not in ('original','oracle','oracle_path'):
@@ -223,7 +227,7 @@ class Trial:
 def execute():
     p=argparse.ArgumentParser()
     p.add_argument('--terrain',choices=['stairs_down','stairs_up','low_platforms','low_platforms_single'],required=True)
-    p.add_argument('--mode',choices=['original','gated','z','xz','xyz','oracle','oracle_path'],default='original')
+    p.add_argument('--mode',choices=['original','gated','stairs','z','xz','xyz','oracle','oracle_path'],default='original')
     p.add_argument('--n',type=int,default=16)
     p.add_argument('--seconds',type=float)
     p.add_argument('--seed',type=int,default=20261230)
