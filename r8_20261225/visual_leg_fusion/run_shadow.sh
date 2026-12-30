@@ -8,8 +8,16 @@ bin="$here/build/r8_observer"
 if [[ ! -x "$bin" ]]; then bin="$here/r8_observer"; fi
 mode="${1:---probe}"
 seconds="${2:-35}"
-if [[ "$mode" != --probe && "$mode" != --twin && "$mode" != --shadow ]]; then exit 2; fi
+if [[ "$mode" != --probe && "$mode" != --twin && "$mode" != --record && "$mode" != --shadow ]]; then exit 2; fi
 if ! [[ "$seconds" =~ ^[1-9][0-9]{0,2}$ ]] || ((seconds<12 || seconds>120)); then exit 2; fi
+if [[ "$mode" == --record ]]; then
+    target="/dev/shm/r8-vilo-$(id -u).pairs"
+    if ((seconds>60)) || [[ -e "$target" || -L "$target" ]]; then
+        echo "Use 12-60 seconds and archive the previous $target first" >&2
+        exit 2
+    fi
+    if (( $(df --output=avail -k /dev/shm | tail -1) < 524288 )); then exit 2; fi
+fi
 if pgrep -x g1_ctrl >/dev/null; then echo 'Start only with controller idle' >&2; exit 3; fi
 cd "$root"
 echo 'ec8412396a8ecadd3b91d7a0dd51e8cff8f31e8f6dd42909be84472f39ae1d29  staging_waist_d455/camera_waist_d455.json' | sha256sum --check --status
@@ -21,7 +29,7 @@ export CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterfac
 work="$(mktemp -d /dev/shm/r8_vilo.XXXXXXXX)"
 cd "$work"
 finish() {
-    for item in capture.bin capture.pending poses.bin poses.pending frames.txt meta.txt twin.json; do
+    for item in pairs.partial capture.bin capture.pending poses.bin poses.pending frames.txt meta.txt twin.json; do
         if [[ -f "$work/$item" ]]; then unlink "$work/$item"; fi
     done
     # rclpy can create an empty ROS log in this dedicated directory.
@@ -47,3 +55,8 @@ if ((code)); then exit "$code"; fi
 extra=()
 if [[ "$mode" == --twin ]]; then extra+=(--with-twin); fi
 python3 -B "$here/audit.py" "$work" "${extra[@]}"
+if [[ "$mode" == --record ]]; then
+    # Same tmpfs. Do not replace an earlier file, even on concurrent invocations.
+    ln -T -- "$work/pairs.partial" "$target"
+    echo "Paired trace in memory at $target" >&2
+fi

@@ -10,7 +10,9 @@ N_STEPS=11
 
 def pair(index,args):
     # Swap *terrain geometry*, not lane seeds, starts, levels, or controller.
-    return PAIRS[index ^ int(args.cross_width)]
+    h,w=PAIRS[index ^ int(args.cross_width)]
+    if args.subgrid: w=.275 if w<.26 else .30
+    return h,w
 
 
 def prepare(args,environment,cam):
@@ -25,11 +27,12 @@ def prepare(args,environment,cam):
         h,w=pair(idx,args)
         cell=z.horizontal_scale
         heights=z.height_field_raw
-        if abs(cell-.05)>1e-6 or heights.shape[0]!=320 or abs(h/z.vertical_scale-round(h/z.vertical_scale))>1.e-5:
+        if abs(cell-(.025 if args.subgrid else .05))>1e-6 or heights.shape[0]!=round(LENGTH/cell) or abs(h/z.vertical_scale-round(h/z.vertical_scale))>1.e-5:
             raise RuntimeError(('unexpected terrain grid',cell,z.vertical_scale,heights.shape))
         if self._slope_threshold*cell>=h: raise RuntimeError('risers are not vertical')
         # Isaac mesh conversion moves the lower point to the higher x-coordinate
         # on ascent (and vice versa on descent). Put the physical edge at OFFSET.
+        if abs(round(w/cell)*cell-w)>1e-5: raise RuntimeError('tread rounding')
         first=heights.shape[0]//2+round(OFFSET/cell)+int(sign<0)
         level=np.clip(1+(np.arange(heights.shape[0])-first)//round(w/cell),0,N_STEPS)
         heights[:]=(sign*level*round(h/z.vertical_scale))[:,None]
@@ -50,13 +53,15 @@ def prepare(args,environment,cam):
     pm.project_capture_np=project
 
 
-def resize(worker):
+def resize(worker,subgrid=False):
     old='new_tt = replace(tt, **overrides)'
     if worker.count(old)!=1: raise RuntimeError('unsupported terrain generator')
-    return worker.replace(old,'''overrides.update(num_rows=4,terrain_width=4.,terrain_length=16.,
+    override='''overrides.update(num_rows=4,terrain_width=4.,terrain_length=16.,
                          max_init_terrain_level=3,horizontal_scale=.05,spacing_size=0.,
                          scale_factor=1.,slope_treshold=1.)
-        new_tt = replace(tt, **overrides)''')
+        new_tt = replace(tt, **overrides)'''
+    if subgrid: override=override.replace('horizontal_scale=.05','horizontal_scale=.025')
+    return worker.replace(old,override)
 
 
 def extract(trial,result):
@@ -105,7 +110,7 @@ def extract(trial,result):
         confident=all(x['z_error']<.04 for x in seq)
         ok=levels==list(range(1,N_STEPS+1))
         alt=all(a['foot']!=b['foot'] for a,b in zip(seq,seq[1:]))
-        rows.append(dict(env=j,cm=[round(height*100),round(width*100)],
+        rows.append(dict(env=j,cm=[round(height*100),round(width*100,2)],
             start_to_edge=round(float(first-pos[0,j,0]),4),
             survived=row['survived'],native_pass=row['passed'],
             got_to_11=bool(seq and seq[-1]['level']==N_STEPS),

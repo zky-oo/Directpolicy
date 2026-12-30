@@ -48,6 +48,7 @@ class Trial:
         self.count=0
         self.imu_log=[]; self.samples=[[] for f in self.fs]
         self.slots=[[] for f in self.fs]
+        self.travel=np.zeros(self.n)
 
     def imu(self,root,q,dq):
         v=root[:,7:10].astype('d')
@@ -84,6 +85,18 @@ class Trial:
         self.feet.append(feet)
         self.force.append(force.reshape(self.n,2,2).sum(-1))
 
+    def true_travel(self,eid,online,tick):
+        if self.args.mode!='oracle_path': return
+        # Isolate selector travel as well as map pose. No velocity averaging,
+        # no access to future frames. Preserve the same trigger thresholds.
+        if tick>0:
+            delta=np.linalg.norm(self.pos[-1][eid,:2].astype(float)-self.pos[-2][eid,:2])
+            if delta>.001: self.travel[eid]+=delta
+        history=online.pose_history[eid]
+        pose=history[tick]
+        online.trackers[eid].cum_dist=self.travel[eid]
+        history[tick]=(pose[0],pose[1],self.travel[eid],pose[3],pose[4])
+
     def update(self,eid,online,bank,when):
         if not self.live[-1][eid]: return
         f=self.fs[eid]
@@ -108,7 +121,7 @@ class Trial:
         if self.args.dump: self.slots[eid].append((self.now,stamps.copy(),p.copy(),tr.pos_o.copy(),tr.yaw_o))
         # Oracle is an isolated diagnostic. It uses only capture and current
         # truth for the 4 maps. It never supplies measurements to the filter.
-        if self.args.mode=='oracle':
+        if self.args.mode in ('oracle','oracle_path'):
             old_truth=np.stack([self.pos[j][eid] for j in stamps]).astype(float)
             xyz=old_truth[:,:3]
             helm=angle(old_truth[:,[6,3,4,5]])
@@ -136,7 +149,7 @@ class Trial:
                          np.c_[caps[:,:3],angle(caps[:,3:7])],align_np,axes) if ok else (None,'weak'))
         applied=axes if candidate is not None else why
         self.applied[applied]+=1
-        if candidate is not None and mode not in ('original','oracle'):
+        if candidate is not None and mode not in ('original','oracle','oracle_path'):
             assert np.array_equal(online.ages[eid],candidate[1])
             assert np.allclose(online.maps[eid][-1],candidate[0][-1],atol=1e-6)
             online.maps[eid]=candidate[0]
@@ -210,7 +223,7 @@ class Trial:
 def execute():
     p=argparse.ArgumentParser()
     p.add_argument('--terrain',choices=['stairs_down','stairs_up','low_platforms','low_platforms_single'],required=True)
-    p.add_argument('--mode',choices=['original','gated','z','xz','xyz','oracle'],default='original')
+    p.add_argument('--mode',choices=['original','gated','z','xz','xyz','oracle','oracle_path'],default='original')
     p.add_argument('--n',type=int,default=16)
     p.add_argument('--seconds',type=float)
     p.add_argument('--seed',type=int,default=20261230)
@@ -218,10 +231,11 @@ def execute():
     p.add_argument('--levels',default='')
     p.add_argument('--out',type=Path,required=True)
     p.add_argument('--fixture',action='store_true')
+    p.add_argument('--subgrid',action='store_true')
     p.add_argument('--cross-width',action='store_true')
     p.add_argument('--dump',choices=['trace_down','trace_up'])
     args=p.parse_args()
-    if args.cross_width and not args.fixture: p.error('--cross-width requires --fixture')
+    if (args.cross_width or args.subgrid) and not args.fixture: p.error('--cross-width and --subgrid require --fixture')
     for path,sha in ((Path(dp.__file__),SHA_EVAL),(CKPT,SHA_CKPT),(NORM,SHA_NORM)):
         if n6.sha256_file(path)!=sha: raise RuntimeError('unexpected file '+str(path))
     tr=Trial(args)
@@ -235,7 +249,8 @@ def execute():
          '''probe.begin(when,root,q,dq,footpos,loads,live)
                 for eid in range(n):
                     online.record_pose'''),
-        ('online.update(eid, bank.data[eid], when)','''online.update(eid, bank.data[eid], when)
+        ('online.update(eid, bank.data[eid], when)','''probe.true_travel(eid,online,step)
+                    online.update(eid, bank.data[eid], when)
                     probe.update(eid,online,bank,when)''')]:
         if worker.count(old)!=1: raise RuntimeError('unsupported eval code')
         worker=worker.replace(old,new)
@@ -244,7 +259,7 @@ def execute():
     if args.fixture:
         import fixture
         fixture.prepare(args,env,CAM)
-        worker=fixture.resize(worker)
+        worker=fixture.resize(worker,args.subgrid)
         args.levels=','.join(str(i%4) for i in range(args.n))
     exec(compile(worker, '<r8-shadow-worker>', 'exec'),env)
     ns=n6.build_namespace(args.terrain,CKPT,args.out.parent,args.delay,args.n,args.seed)
@@ -257,6 +272,7 @@ def execute():
     if args.fixture:
         results['uniform_11']=fixture.extract(tr,results)
         results['cross_width']=args.cross_width
+        results['subgrid']=args.subgrid
     results['schedule']='fixed_full_stick' if args.fixture else 'native_randomized'
     results['camera']=dict(xyz_m=CAM['xyz_m'],rpy_deg=CAM['rpy_deg'])
     results['evaluator']=SHA_EVAL

@@ -3,6 +3,7 @@
 #include "fusion.hpp"
 #include "camera_clock.hpp"
 #include "companion.hpp"
+#include "paired_trace.hpp"
 #include <unitree/idl/hg/LowState_.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
 #include <array>
@@ -55,7 +56,7 @@ struct Source {
             tick=msg.tick();
             if(q.size()>=2048) { q.pop_front(); ++dropped; }
             q.push_back(s);
-        },1);
+        },0); // Direct minimal callback. A one-slot worker loses ticks under load.
     }
     int take(std::deque<Sample>& v) {
         std::lock_guard<std::mutex> lock(mutex); v.swap(q); return dropped;
@@ -112,14 +113,17 @@ struct Writer {
 };
 }
 int main(int argc,char** argv) {
-    if(argc!=2 || (std::string(argv[1])!="--shadow" && std::string(argv[1])!="--probe" && std::string(argv[1])!="--twin")) {
-        std::cerr<<"Use --probe, --shadow or --twin and feed camera_probe.py metadata on stdin\n"; return 2;
+    if(argc!=2 || (std::string(argv[1])!="--shadow" && std::string(argv[1])!="--probe" && std::string(argv[1])!="--twin" && std::string(argv[1])!="--record")) {
+        std::cerr<<"Use --probe, --shadow --twin or --record and feed camera_probe.py metadata on stdin\n"; return 2;
     }
     const bool twin=std::string(argv[1])=="--twin";
+    const bool record=std::string(argv[1])=="--record";
     const bool save=twin || std::string(argv[1])=="--shadow";
     struct stat info{};
-    if(save && (stat(".",&info)!=0 || info.st_uid!=geteuid() || (info.st_mode&0077) ||
+    if((save || record) && (stat(".",&info)!=0 || info.st_uid!=geteuid() || (info.st_mode&0077) ||
                 access("poses.bin",F_OK)==0 || access("poses.pending",F_OK)==0 || access("capture.bin",F_OK)==0)) return 3;
+    Trace trace;
+    if(record && !trace.begin()) return 8;
     unitree::robot::ChannelFactory::Instance()->Init(0,"eth0");
     Source source;
     Stream st(SensorMode::SurfacesAndEdges);
@@ -162,9 +166,10 @@ int main(int argc,char** argv) {
         miss=source.take(states);
         bool invalid=false;
         for(auto& s:states) { if(st.push(s)<0) { ++imu_bad; invalid=true; } ++imu; }
-        if(invalid || states.empty()) { ++imu_bad; continue; }
+        if(invalid || states.empty()) { ++imu_bad; if(record) return 9; continue; }
         const auto avail=mono();
         const int code=st.depth(ft.center*1e-9,avail*1e-9,cam,pixels.data());
+        if(!trace.add(m.index,head.ns,ft.center,avail,cam,pixels.data(),states,miss,code,st.filter.x)) return 8;
         if(code<=-10) { ++imu_bad; continue; }
         ++frames;
         if(code==1) ++updates;
@@ -186,6 +191,7 @@ int main(int argc,char** argv) {
             <<" "<<x.ba.transpose()<<" "<<x.bg.transpose()<<" "<<x.bl.transpose()<<" "<<s.knee[0]<<" "<<s.knee[1]
             <<" "<<s.q[12]<<" "<<s.q[13]<<" "<<s.q[14]<<" "<<max_speed<<"\n";
     }
+    if(!trace.finish()) return 8;
     std::cerr<<"metadata "<<total<<" paired "<<pair<<" clock_skip "<<clock_bad<<" clock_resets "
         <<clock.resets<<" bad_depth "<<depth_bad<<" bad_imu "<<imu_bad<<" imu "<<imu
         <<" tick_gaps "<<miss<<" frames "<<frames<<" visual_updates "<<updates
